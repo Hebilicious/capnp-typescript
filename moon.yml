@@ -18,7 +18,23 @@ tasks:
     outputs:
       - "dist/**/*"
 
+  gen-test-schemas:
+    description: "Compile testdata schemas into test/generated/ for typed tests."
+    command: "node"
+    args: ["scripts/gen-test-schemas.ts"]
+    inputs:
+      - "src/compiler.ts"
+      - "src/schema.ts"
+      - "src/wire.ts"
+      - "scripts/gen-test-schemas.ts"
+      - "testdata/calculator.capnp"
+      - "testdata/rpc-interop.capnp"
+      - "testdata/spec-corpus.capnp"
+    outputs:
+      - "test/generated/**/*"
+
   typecheck:
+    deps: ["gen-test-schemas"]
     description: "Run strict TypeScript typechecking."
     command: "pnpm"
     args: ["exec", "tsc", "--noEmit"]
@@ -31,6 +47,7 @@ tasks:
       - "package.json"
 
   lint:
+    deps: ["gen-test-schemas"]
     description: "Run type-aware oxlint across the repository."
     command: "pnpm"
     args: ["exec", "oxlint", "--type-aware", "--deny-warnings", "."]
@@ -44,13 +61,25 @@ tasks:
       - "package.json"
 
   test:
-    description: "Run unit, Node transport, WebSocket, and C++ capnp framing interop tests."
+    deps: ["gen-test-schemas"]
+    description: "Run unit, Node transport, WebSocket, TLA+ trace conformance, and C++ capnp framing/RPC interop tests."
     command: "node"
     args: ["--test", "test/*.test.ts"]
     inputs:
       - "src/**/*.ts"
       - "test/**/*.ts"
+      - "test/cpp-interop/**/*"
       - "testdata/**/*"
+      - "model/**/*"
+      - "package.json"
+
+  model:
+    description: "Model-check Level 1-4 RPC TLA+ specs and broken variants with everystate."
+    command: "node"
+    args: ["scripts/check-models.ts"]
+    inputs:
+      - "model/**/*"
+      - "scripts/check-models.ts"
       - "package.json"
 
   test-pack:
@@ -74,11 +103,12 @@ tasks:
       - "package.json"
 
   verify:
-    description: "Run all build, lint, typecheck, test, interop, bundle/tarball, and release config checks."
+    description: "Run all build, lint, typecheck, model, test, interop, bundle/tarball, and release config checks."
     deps:
       - "build"
       - "typecheck"
       - "lint"
+      - "model"
       - "test"
       - "test-pack"
       - "check-kazix"

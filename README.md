@@ -129,10 +129,12 @@ All frame decoders and `RpcConnection` enforce `CapnpLimits`:
 - `traversalLimitWords` (default `8_388_608` words): applied to every decoded `Message`.
 - `nestingLimit` (default `64`): applied as pointer depth limit when reading incoming RPC messages.
 - `MAX_SEGMENTS` (`512`): caps segment table count.
+- `Text` fields enforce valid UTF-8 with a trailing NUL byte and reject embedded NUL (`\0`) bytes (RPC exception reasons sanitize embedded NUL bytes to `\uFFFD` before wire encoding).
+- `RpcConnectionOptions.onTrace` and `VatOptions.onTrace` provide opt-in, zero-overhead lifecycle tracing isolated from protocol state transitions.
 
 ## Verification
 
-Run build, strict typecheck, type-aware `oxlint`, unit/Node/WebSocket/C++ `capnp` interop tests, browser bundle purity, tarball install smoke test, Kazix check, and site build/tests:
+Run build, strict typecheck, type-aware `oxlint`, TLA+/`everystate` Level 1–4 RPC model checks and broken-variant tests, live bidirectional C++ `libcapnp-rpc` interop (unpacked & packed), `fast-check` differential C++ fuzzing, browser bundle purity, tarball install smoke test, Kazix check, and site build/tests:
 
 ```sh
 moon run verify site:typecheck site:test site:build

@@ -127,6 +127,7 @@ test("compiler emits strict, lint-clean TypeScript for all testdata schemas", ()
     writeCompiledBatch(workDir, ["testdata/calculator.capnp"]);
     writeCompiledBatch(workDir, ["testdata/common.capnp", "testdata/inheritance.capnp"]);
     writeCompiledBatch(workDir, ["testdata/aircon-subset.capnp"]);
+    writeCompiledBatch(workDir, ["testdata/spec-corpus.capnp"]);
 
     const generated = [
       "testdata/wire-full.capnp.ts",
@@ -135,6 +136,7 @@ test("compiler emits strict, lint-clean TypeScript for all testdata schemas", ()
       "testdata/common.capnp.ts",
       "testdata/inheritance.capnp.ts",
       "testdata/aircon-subset.capnp.ts",
+      "testdata/spec-corpus.capnp.ts",
     ];
     for (const rel of generated) {
       const text = readFileSync(path.join(workDir, rel), "utf-8");

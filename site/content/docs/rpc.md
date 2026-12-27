@@ -17,6 +17,7 @@ description: "Two-party promise pipelining, streaming, Level 2 persistence, Leve
 - Pass `{ signal }` in call options to send a `Finish` cancellation when an `AbortSignal` fires.
 - E-order `Disembargo` (`senderLoopback` / `receiverLoopback`) preserves causal call ordering when a promised capability resolves to a local or imported target.
 - `proxyCapability(client)` forwards calls across connections; a `FinalizationRegistry` releases leaked handles if a caller forgets `.release()`.
+- `RpcConnectionOptions.onTrace` and `VatOptions.onTrace` expose opt-in, zero-overhead lifecycle tracing isolated from protocol state transitions.
 
 ### Streaming backpressure
 

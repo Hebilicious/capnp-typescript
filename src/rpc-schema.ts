@@ -427,11 +427,15 @@ export function readRpcException(s: Struct): RpcException {
   return trace !== undefined ? { reason, type, trace } : { reason, type };
 }
 
+function sanitizeRpcText(value: string): string {
+  return value.includes("\0") ? value.replaceAll("\0", "\uFFFD") : value;
+}
+
 export function writeRpcException(ptr: Pointer, exc: RpcException): void {
   const s = ptr.initStruct(SIZE_EXCEPTION);
   s.setEnum(4, exc.type);
-  if (exc.reason.length > 0) s.setText(0, exc.reason);
-  if (exc.trace !== undefined && exc.trace.length > 0) s.setText(1, exc.trace);
+  if (exc.reason.length > 0) s.setText(0, sanitizeRpcText(exc.reason));
+  if (exc.trace !== undefined && exc.trace.length > 0) s.setText(1, sanitizeRpcText(exc.trace));
 }
 
 export function readPromisedAnswer(s: Struct): RpcPromisedAnswer {

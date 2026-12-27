@@ -1337,6 +1337,9 @@ export class Pointer {
       throw new CapnpWireError("invalid-pointer", "Text missing trailing NUL byte.");
     }
     const slice = seg.bytes.subarray(target.byteOffset, target.byteOffset + target.count - 1);
+    if (slice.includes(0)) {
+      throw new CapnpWireError("invalid-utf8", "Text contains embedded NUL byte.");
+    }
     try {
       return UTF8_DECODER.decode(slice);
     } catch {
@@ -1346,6 +1349,9 @@ export class Pointer {
 
   setText(value: string): void {
     this.assertWritable();
+    if (value.includes("\0")) {
+      throw new CapnpWireError("invalid-argument", "Text cannot contain embedded NUL bytes.");
+    }
     const encoded = UTF8_ENCODER.encode(value);
     const lenWithNul = encoded.byteLength + 1;
     if (lenWithNul > MAX_UNSIGNED_29) {

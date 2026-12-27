@@ -22,6 +22,7 @@ Pass `CapnpLimits` (or `WireLimits` for low-level wire calls) to any decoder, tr
 
 - **Pre-allocation validation:** Segment counts and word lengths are validated with overflow-safe arithmetic before allocating any `Uint8Array`.
 - **Single-frame packed decoding:** `unpackCapnpFrame` stops after the first complete frame and rejects trailing packed bytes instead of expanding an unbounded stream.
+- **Strict `Text` UTF-8 & NUL validation:** `Text` fields enforce valid UTF-8 with a trailing NUL byte and reject embedded NUL (`\0`) bytes; RPC exception reasons sanitize embedded NUL bytes to `\uFFFD` before wire encoding.
 - **Strict WebSocket binary framing:** `webSocketCapnpTransport` and `nodeWebSocketCapnpTransport` reject non-binary frames and close cleanly even when browser `WebSocket` forbids reserved close codes.
 
 ## Error types
@@ -35,9 +36,10 @@ Pass `CapnpLimits` (or `WireLimits` for low-level wire calls) to any decoder, tr
 
 ## C++ `capnp` interop
 
-CI verifies byte-for-byte parity against the reference C++ `capnp` CLI:
+CI verifies wire, compiler, and RPC parity against the reference C++ `capnp` toolchain and formal models:
 
-- **Wire & packing:** Unpacked and `--packed` fixtures encoded/decoded across `capnp encode` and `capnp decode` (`testdata/interop.capnp`, `testdata/wire-full.capnp`).
+- **Wire, packing & fuzzing:** Unpacked and `--packed` fixtures (`testdata/interop.capnp`, `testdata/wire-full.capnp`, `testdata/spec-corpus.capnp`) plus a deterministic `fast-check` differential fuzzer checked against `capnp encode`, `capnp decode`, and `capnp convert`.
 - **Canonicalization:** `canonicalizeMessage`, `canonicalizeFrame`, and `canonicalizeFlat` match `capnp convert binary:canonical` byte-for-byte.
 - **Schema compiler:** `capnp compile -o-` output feeds `compileCodeGeneratorRequest` and the generated TypeScript compiles under `tsc --strict`.
+- **Live C++ RPC & formal models:** Bidirectional RPC interop against C++ `libcapnp-rpc` (`TwoPartyServer` and `TwoPartyClient`, unpacked and packed), plus TLA+/`everystate` Level 1–4 lifecycle model checking with broken-variant negative tests and live `onTrace` conformance.
 - **Package purity:** `moon run verify` checks zero Node.js / `ws` imports in browser bundles (`esbuild --platform=browser`) and installs the packed npm tarball in an isolated project.
