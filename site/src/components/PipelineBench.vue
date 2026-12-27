@@ -3,11 +3,11 @@ import { computed } from "vue";
 import { steps, type Mode, type Pulse } from "../pipeline.ts";
 import type { ChainDepth } from "../wire.ts";
 
-const props = defineProps<{ depth: ChainDepth; latency: number; pulses: readonly Pulse[]; denied: boolean }>();
+const props = defineProps<{ depth: ChainDepth; latency: number; pulses: readonly Pulse[]; denied: boolean; resolved: boolean }>();
 const emit = defineEmits<{ launch: [mode: Mode] }>();
 const calls = computed(() => steps.slice(0, props.depth));
 const burst = computed(() => props.pulses.findLast((pulse) => pulse.mode === "pipelined"));
-const pending = computed(() => burst.value !== undefined && burst.value.progress < 1 && !burst.value.returning);
+const pending = computed(() => !props.resolved || (burst.value !== undefined && burst.value.progress < 1 && !burst.value.returning));
 
 function rail(index: number): string {
   const y = 2 + (index + .5) * 130 / props.depth;

@@ -9,14 +9,20 @@ const layers = [
   { id: "rpc", name: "RPC Pipeline", icon: "M1 5h16l-4-4m4 12H1l4 4M1 9h16" },
 ] as const;
 type Layer = typeof layers[number]["id"];
-const active = shallowRef<Layer>();
+const selected = shallowRef<Layer>();
+const hovered = shallowRef<Layer>();
+const active = computed(() => hovered.value ?? selected.value);
 const bursts = shallowRef<number[]>([]);
 let sequence = 0;
 
 const readout = computed(() => {
   const run = props.result;
-  if (active.value === undefined) return "Choose a layer to inspect the openAlbum call";
-  if (active.value === "typescript") return "const album = albumCall.pipeline(0)";
+  if (active.value === undefined) return "Click a layer to inspect the live call";
+  if (active.value === "typescript") {
+    if (run?.depth === 2) return "gallery.call(IFACE_GALLERY, 0, openAlbum)";
+    if (run?.depth === 4) return "photoCall.pipeline(0).call(IFACE_PHOTO, 0, signUrl)";
+    return "albumCall.pipeline(0).call(IFACE_ALBUM, 0, readPhoto)";
+  }
   if (active.value === "words") {
     const frame = run?.frames.find((entry) => entry.kind.startsWith("Call("))?.raw;
     if (frame) {
@@ -28,11 +34,15 @@ const readout = computed(() => {
   return run ? `${run.depth} chained calls · ${run.roundTrips} RTT · ${run.errorText ?? "live in browser"}` : "Connecting to the gallery…";
 });
 
-function activate(layer: Layer): void {
-  active.value = layer;
+function selectLayer(layer: Layer): void {
+  selected.value = selected.value === layer ? undefined : layer;
   if (window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
     bursts.value = [...bursts.value, ++sequence];
   }
+}
+
+function clearHover(layer: Layer): void {
+  if (hovered.value === layer) hovered.value = undefined;
 }
 
 function finish(id: number): void {
@@ -145,7 +155,7 @@ function finish(id: number): void {
           <use href="#cross" x="560" y="60"/><use href="#cross" x="200" y="460"/>
           <use href="#cross" x="720" y="180"/><use href="#cross" x="240" y="60"/>
         </g>
-        <g class="slab rpc" @mouseenter="activate('rpc')" @click="activate('rpc')">
+        <g class="slab rpc" @click="selectLayer('rpc')">
           <g transform="translate(400 411) scale(1.16)">
             <use href="#wall" y="14" fill="url(#side)" stroke="#4674c6"/>
             <use href="#lip" y="30" stroke="#366fca" stroke-width="2"/>
@@ -173,7 +183,7 @@ function finish(id: number): void {
             <use href="#light" y="122"/>
           </g>
         </g>
-        <g class="slab words" @mouseenter="activate('words')" @click="activate('words')">
+        <g class="slab words" @click="selectLayer('words')">
           <g transform="translate(400 288) scale(1.03)">
             <use href="#wall" y="9" fill="url(#side)" stroke="#1d68f4"/>
             <use href="#wall" fill="url(#glass)" stroke="#8fdaff" stroke-width="2"/>
@@ -191,7 +201,7 @@ function finish(id: number): void {
             <use href="#light" x="-112" y="58"/><use href="#light" x="92" y="68"/>
           </g>
         </g>
-        <g class="slab typescript" @mouseenter="activate('typescript')" @click="activate('typescript')">
+        <g class="slab typescript" @click="selectLayer('typescript')">
           <g transform="translate(400 156)">
             <ellipse rx="242" ry="135" cy="17" fill="url(#bloom)" pointer-events="none"/>
             <use href="#wall" y="21" fill="url(#side)" stroke="#539dff"/>
@@ -242,7 +252,7 @@ function finish(id: number): void {
         </g>
       </svg>
       <button v-for="layer in layers" :key="layer.id" type="button" :class="['layer-button', layer.id]"
-        :aria-pressed="active === layer.id" @mouseenter="activate(layer.id)" @click="activate(layer.id)">
+        :aria-pressed="selected === layer.id" @mouseenter="hovered = layer.id" @mouseleave="clearHover(layer.id)" @click="selectLayer(layer.id)">
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <path :d="layer.icon"/>
         </svg>

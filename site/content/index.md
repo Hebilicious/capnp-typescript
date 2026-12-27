@@ -16,7 +16,7 @@ const pipeline = shallowRef();
 <section class="hero">
   <div class="hero-copy">
     <p class="version"><span>v%CAPNP_TYPESCRIPT_VERSION%</span> capnp-typescript</p>
-    <h1>Cap’n Proto <br><span>for </span><em>TypeScript</em></h1>
+    <h1>Cap’n Proto <br>for <em>TypeScript</em></h1>
     <p class="lead">Zero-dependency serialization, a schema compiler and Level 1–4 RPC in pure TypeScript. Runs in browsers, Workers, Deno, Bun and Node.js.</p>
     <div class="actions">
       <a class="primary" href="/docs/">Read the docs <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-6-6 6 6-6 6"/></svg></a>

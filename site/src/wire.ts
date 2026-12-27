@@ -343,7 +343,7 @@ export async function runTrueSequential(albumName = "tokyo-2026", depth: ChainDe
 }
 
 export async function captureOpenAlbumFrame(album = "tokyo-2026"): Promise<Uint8Array> {
-  const res = await runPipelined(album, 3);
+  const res = await runPipelined(album);
   const callFrame = res.frames.find((f) => f.direction === "c->s" && f.kind.startsWith("Call(q=2"));
   if (callFrame === undefined) throw new Error("Failed to capture Call frame.");
   return callFrame.raw;

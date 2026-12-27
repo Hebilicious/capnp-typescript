@@ -42,6 +42,15 @@ test("live capnp-typescript propagates forbidden album error in 1 RTT when pipel
   assert.equal(pipe.photoText, null);
   assert.match(seq.errorText ?? "", /Album access denied/u);
   assert.match(pipe.errorText ?? "", /Album access denied/u);
+
+  const pipeCalls = pipe.frames.filter((frame) => frame.direction === "c->s");
+  const pipeReturns = pipe.frames.filter((frame) => frame.direction === "s->c" && frame.kind.startsWith("Return("));
+  assert.equal(pipeCalls.length, 4);
+  assert.equal(pipeReturns.length, 4);
+  assert.ok(pipeCalls.every((frame) => frame.roundTrip === 1));
+
+  const seqCalls = seq.frames.filter((frame) => frame.direction === "c->s");
+  assert.equal(seqCalls.length, 2);
 });
 
 test("wire frame annotator identifies segment table, root pointer, text payload, and packed tags", async () => {

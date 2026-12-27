@@ -86,7 +86,7 @@ onUnmounted(clearFlights);
           <button type="button" class="deny" :aria-pressed="denied" @click="album = 'forbidden'">Deny album</button>
         </div>
       </div>
-      <PipelineBench :depth="depth" :latency="latency" :pulses="pulses" :denied="denied" @launch="launch" />
+      <PipelineBench :depth="depth" :latency="latency" :pulses="pulses" :denied="denied" :resolved="Boolean(results.pipelined)" @launch="launch" />
       <figcaption class="comparison">
         <div v-for="mode in modes" :key="mode" class="lane" :class="mode">
           <button type="button" class="launch" @click="launch(mode)">
