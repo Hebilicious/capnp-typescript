@@ -32,8 +32,7 @@ CloseWhileLeaking ==
 
 DirectBypassesEmbargo ==
     /\ ~closed
-    /\ embargo = "active"
-    /\ directAfterEmbargo' = TRUE
+    /\ directAfterEmbargo' = (embargo /= "none")
     /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, doubleRelease, closed>>
 
 ReopenFinalizedAnswer(q) ==

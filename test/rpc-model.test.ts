@@ -422,10 +422,14 @@ test("Level 2 TLA+ conformance: real PersistentRegistry save, disconnect, reconn
     bootAlice.release();
 
     alice.disconnect("vHost");
-    observations.push({ action: "Disconnect", state: { connected: false } });
+    const connectedAfterDisconnect = alice.getConnection("vHost") !== undefined;
+    assert.equal(connectedAfterDisconnect, false);
+    observations.push({ action: "Disconnect", state: { connected: connectedAfterDisconnect } });
 
     await alice.connect("vHost");
-    observations.push({ action: "Reconnect", state: { connected: true } });
+    const connectedAfterReconnect = alice.getConnection("vHost") !== undefined;
+    assert.equal(connectedAfterReconnect, true);
+    observations.push({ action: "Reconnect", state: { connected: connectedAfterReconnect } });
 
     const malloryRestored = mallory.restore("vHost", sturdyRef);
     let malloryOutcome: "ok" | "rejected" = "ok";
@@ -446,8 +450,9 @@ test("Level 2 TLA+ conformance: real PersistentRegistry save, disconnect, reconn
     aliceRestored.release();
     observations.push({ action: "Restore", params: ["vAlice"], state: { restoreOutcome: "ok", restoredBy: "vAlice" } });
 
-    registry.revoke(sturdyRef);
-    observations.push({ action: "Revoke", state: { saved: false } });
+    const revoked = registry.revoke(sturdyRef);
+    assert.equal(revoked, true);
+    observations.push({ action: "Revoke", state: { saved: !revoked } });
 
     const afterRevoke = alice.restore("vHost", sturdyRef);
     let revokedOutcome: "ok" | "rejected" = "ok";

@@ -190,7 +190,7 @@ LiftEmbargo ==
 ExecuteDirect ==
     /\ ~closed
     /\ embargo /= "active"
-    /\ directAfterEmbargo' = (embargo = "lifted")
+    /\ directAfterEmbargo' = (embargo /= "none")
     /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, doubleRelease, closed>>
 
 CleanClose ==

@@ -1,4 +1,6 @@
 ---- MODULE RpcLevel2 ----
+EXTENDS Naturals
+
 CONSTANTS Vats
 
 VARIABLES
@@ -6,9 +8,10 @@ VARIABLES
     saved,
     sealedOwner,
     restoredBy,
-    restoreOutcome
+    restoreOutcome,
+    restoreCount
 
-vars == <<connected, saved, sealedOwner, restoredBy, restoreOutcome>>
+vars == <<connected, saved, sealedOwner, restoredBy, restoreOutcome, restoreCount>>
 
 Init ==
     /\ connected = TRUE
@@ -16,6 +19,7 @@ Init ==
     /\ sealedOwner = "none"
     /\ restoredBy = "none"
     /\ restoreOutcome = "none"
+    /\ restoreCount = 0
 
 Save(owner) ==
     /\ connected
@@ -23,20 +27,22 @@ Save(owner) ==
     /\ sealedOwner = "none"
     /\ saved' = TRUE
     /\ sealedOwner' = owner
-    /\ UNCHANGED <<connected, restoredBy, restoreOutcome>>
+    /\ UNCHANGED <<connected, restoredBy, restoreOutcome, restoreCount>>
 
 Disconnect ==
     /\ connected
     /\ connected' = FALSE
-    /\ UNCHANGED <<saved, sealedOwner, restoredBy, restoreOutcome>>
+    /\ UNCHANGED <<saved, sealedOwner, restoredBy, restoreOutcome, restoreCount>>
 
 Reconnect ==
     /\ ~connected
     /\ connected' = TRUE
-    /\ UNCHANGED <<saved, sealedOwner, restoredBy, restoreOutcome>>
+    /\ UNCHANGED <<saved, sealedOwner, restoredBy, restoreOutcome, restoreCount>>
 
 Restore(caller) ==
     /\ connected
+    /\ restoreCount < 3
+    /\ restoreCount' = restoreCount + 1
     /\ IF saved /\ caller = sealedOwner THEN
            /\ restoredBy' = caller
            /\ restoreOutcome' = "ok"
@@ -48,7 +54,7 @@ Restore(caller) ==
 Revoke ==
     /\ saved
     /\ saved' = FALSE
-    /\ UNCHANGED <<connected, sealedOwner, restoredBy, restoreOutcome>>
+    /\ UNCHANGED <<connected, sealedOwner, restoredBy, restoreOutcome, restoreCount>>
 
 Next ==
     \/ \E o \in Vats : Save(o)
@@ -63,10 +69,10 @@ RestoreRequiresOwner ==
     restoreOutcome = "ok" => (restoredBy = sealedOwner /\ sealedOwner /= "none")
 
 RestoreRequiresSaved ==
-    [][(restoreOutcome' = "ok" /\ restoreOutcome /= "ok") => saved]_vars
+    [][(restoreCount' > restoreCount /\ restoreOutcome' = "ok") => saved]_vars
 
 RestoreRequiresConnected ==
-    [][(restoreOutcome' /= restoreOutcome) => connected]_vars
+    [][(restoreCount' > restoreCount) => connected]_vars
 
 OwnerImmutableOnceSaved ==
     [][(saved /\ saved') => sealedOwner' = sealedOwner]_vars
