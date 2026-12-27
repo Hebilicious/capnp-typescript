@@ -9,12 +9,11 @@ interface RpcInterop {
   unimplementedOp @2 () -> (ok :Bool);
   hold @3 (tag :Text) -> (released :Bool) $Cxx.allowCancellation;
   waitForHold @4 (tag :Text) -> (started :Bool);
-  releaseHold @5 (tag :Text) -> (ok :Bool);
-  waitForCanceledHold @6 (tag :Text) -> (canceled :Bool);
-  createTracked @7 () -> (cap :Tracked);
-  waitForRelease @8 (targetCount :UInt32) -> (released :UInt32);
-  getStats @9 () -> (activeTracked :UInt32, releasedTracked :UInt32, canceledHolds :UInt32);
-  echoFunction @10 (func :Calc.Calculator.Function) -> (func :Calc.Calculator.Function);
+  waitForCanceledHold @5 (tag :Text) -> (canceled :Bool);
+  createTracked @6 () -> (cap :Tracked);
+  waitForRelease @7 (targetCount :UInt32) -> (released :UInt32);
+  getStats @8 () -> (activeTracked :UInt32, releasedTracked :UInt32, canceledHolds :UInt32);
+  echoFunction @9 (func :Calc.Calculator.Function) -> (func :Calc.Calculator.Function);
 
   interface Tracked {
     ping @0 () -> (reply :Text);

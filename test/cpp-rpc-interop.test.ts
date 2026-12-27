@@ -71,8 +71,6 @@ function writeCallExpr(
 interface HoldState {
   started: boolean;
   canceled: boolean;
-  completed: boolean;
-  releaseFn: ((val: boolean) => void) | undefined;
   startWaiters: Array<() => void>;
   cancelWaiters: Array<() => void>;
 }
@@ -98,8 +96,6 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
       entry = {
         started: false,
         canceled: false,
-        completed: false,
-        releaseFn: undefined,
         startWaiters: [],
         cancelWaiters: [],
       };
@@ -373,11 +369,10 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
         const entry = getOrCreateHold(tag);
         entry.started = true;
         for (const w of entry.startWaiters.splice(0)) w();
-        const releasedVal = await new Promise<boolean>((resolve, reject) => {
+        await new Promise<never>((_resolve, reject) => {
           const onAbort = () => {
-            if (!entry.completed) {
+            if (!entry.canceled) {
               entry.canceled = true;
-              entry.releaseFn = undefined;
               stats.canceledHolds += 1;
               for (const w of entry.cancelWaiters.splice(0)) w();
             }
@@ -388,18 +383,7 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
             return;
           }
           ctx.signal.addEventListener("abort", onAbort, { once: true });
-          entry.releaseFn = (v: boolean) => {
-            entry.completed = true;
-            entry.releaseFn = undefined;
-            ctx.signal.removeEventListener("abort", onAbort);
-            resolve(v);
-          };
         });
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setBool(0, releasedVal);
-          },
-        };
       }
       if (methodId === 4) {
         const tag = root.getText(0);
@@ -417,17 +401,6 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
       }
       if (methodId === 5) {
         const tag = root.getText(0);
-        const entry = holds.get(tag);
-        const ok = entry?.releaseFn !== undefined;
-        entry?.releaseFn?.(true);
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setBool(0, ok);
-          },
-        };
-      }
-      if (methodId === 6) {
-        const tag = root.getText(0);
         const entry = getOrCreateHold(tag);
         if (!entry.canceled) {
           await new Promise<void>((resolve) => {
@@ -440,7 +413,7 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
           },
         };
       }
-      if (methodId === 7) {
+      if (methodId === 6) {
         return {
           build: (outRoot, exportCap) => {
             const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
@@ -448,7 +421,7 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
           },
         };
       }
-      if (methodId === 8) {
+      if (methodId === 7) {
         const target = root.getUint32(0);
         const count = stats.releasedTracked >= target
           ? stats.releasedTracked
@@ -461,7 +434,7 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
           },
         };
       }
-      if (methodId === 9) {
+      if (methodId === 8) {
         return {
           build: (outRoot) => {
             const res = initStructAtPtr(outRoot, ObjectSize.fromWords(2, 0));
@@ -471,7 +444,7 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
           },
         };
       }
-      if (methodId === 10) {
+      if (methodId === 9) {
         const idx = readInterfaceCapIndex(root, 0);
         const fnClient = idx === undefined ? null : ctx.getCap(idx);
         if (fnClient === null) {
@@ -776,7 +749,7 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
           };
         },
       };
-      const echoCall = boot.call(IFACE_RPC_INTEROP, 10, (root, addCap) => {
+      const echoCall = boot.call(IFACE_RPC_INTEROP, 9, (root, addCap) => {
         const p = initStructAtPtr(root, new ObjectSize(0, 1));
         writeInterfaceField(p, 0, addCap(localFn));
       });
@@ -857,7 +830,7 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
     }
 
     {
-      const createRes = await boot.call(IFACE_RPC_INTEROP, 7, (root) => {
+      const createRes = await boot.call(IFACE_RPC_INTEROP, 6, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
       }).promise;
       const capIdx = readInterfaceCapIndex(readRootStruct(createRes.content), 0);
@@ -872,7 +845,7 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       assert.equal(readRootStruct(pingRes.content).getText(0), "pong");
       pingRes.release();
 
-      const stats1 = await boot.call(IFACE_RPC_INTEROP, 9, (root) => {
+      const stats1 = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
       }).promise;
       assert.equal(readRootStruct(stats1.content).getUint32(0), 1);
@@ -880,13 +853,13 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
 
       tracked.release();
 
-      const waitRelRes = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
+      const waitRelRes = await boot.call(IFACE_RPC_INTEROP, 7, (root) => {
         initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, 1);
       }).promise;
       assert.ok(readRootStruct(waitRelRes.content).getUint32(0) >= 1);
       waitRelRes.release();
 
-      const stats2 = await boot.call(IFACE_RPC_INTEROP, 9, (root) => {
+      const stats2 = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
       }).promise;
       assert.equal(readRootStruct(stats2.content).getUint32(0), 0);
@@ -917,13 +890,13 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       ac.abort();
       assert.equal(await holdSettled, "rejected");
 
-      const waitCancelRes = await boot.call(IFACE_RPC_INTEROP, 6, (root) => {
+      const waitCancelRes = await boot.call(IFACE_RPC_INTEROP, 5, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "ts-cancel");
       }).promise;
       assert.equal(readRootStruct(waitCancelRes.content).getBool(0), true);
       waitCancelRes.release();
 
-      const statsRes = await boot.call(IFACE_RPC_INTEROP, 9, (root) => {
+      const statsRes = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
       }).promise;
       assert.ok(readRootStruct(statsRes.content).getUint32(8) >= 1);

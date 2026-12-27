@@ -56,7 +56,7 @@ tasks:
       - "package.json"
 
   model:
-    description: "Model-check Level 1, 3, and 4 RPC TLA+ specs, broken variants, and negative conform traces with everystate."
+    description: "Model-check Level 1-4 RPC TLA+ specs and broken variants with everystate."
     command: "node"
     args: ["scripts/check-models.ts"]
     inputs:
