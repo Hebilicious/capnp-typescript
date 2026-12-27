@@ -1,5 +1,5 @@
 <script setup lang="ts" vapor>
-import { ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { steps, type Pulse } from "../pipeline.ts";
 
 defineProps<{ pulses: readonly Pulse[]; denied: boolean }>();
@@ -12,7 +12,33 @@ const parts = [
   { name: "Photo store", x: 894, y: 268, detail: "The album handles readPhoto and returns the photo descriptor as text." },
   { name: "Promise resolution slot", x: 738, y: 310, detail: "albumCall.pipeline(0) targets the future album. The server resolves that slot before dispatching readPhoto." },
 ] as const;
-const selected = ref<typeof parts[number]>();
+type Part = typeof parts[number];
+const hovered = ref<Part>();
+const focused = ref<Part>();
+const selected = computed(() => hovered.value ?? focused.value);
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape") return;
+  hovered.value = undefined;
+  focused.value = undefined;
+}
+
+function clearHover(part: Part): void {
+  if (hovered.value === part) hovered.value = undefined;
+}
+
+function clearFocus(part: Part): void {
+  if (focused.value === part) focused.value = undefined;
+}
+
+watch(selected, (current, _prev, onCleanup) => {
+  if (current === undefined || typeof document === "undefined") return;
+  document.addEventListener("keydown", onKeydown);
+  onCleanup(() => document.removeEventListener("keydown", onKeydown));
+});
+onUnmounted(() => {
+  if (typeof document !== "undefined") document.removeEventListener("keydown", onKeydown);
+});
 
 function rail(index: number): string {
   return `translate(${145 - 24 * index} ${38 + 44 * index})`;
@@ -29,7 +55,7 @@ function packet(pulse: Pulse): string {
   <div class="bench-labels" aria-hidden="true">
     <span>Client vat</span><span>Network gap</span><span>Server vat</span>
   </div>
-  <div class="bench" @keydown.esc="selected = undefined">
+  <div class="bench">
     <svg viewBox="0 0 1060 430" fill="none" stroke-linejoin="round" aria-hidden="true">
       <defs>
         <linearGradient id="lid" x2=".78" y2=".95">
@@ -219,8 +245,9 @@ function packet(pulse: Pulse): string {
     <button v-for="part in parts" :key="part.name" type="button" class="hotspot"
       :style="{ left: part.x / 1060 * 100 + '%', top: part.y / 430 * 100 + '%' }"
       :aria-label="part.name + '. ' + part.detail"
-      @mouseenter="selected = part" @focus="selected = part" @click="selected = part"
-      @mouseleave="selected = undefined" @blur="selected = undefined">
+      @mouseenter="hovered = part" @mouseleave="clearHover(part)"
+      @focus="focused = part" @blur="clearFocus(part)"
+      @click="focused = part">
       <span aria-hidden="true">+</span>
     </button>
     <div v-if="selected" class="callout" role="tooltip"

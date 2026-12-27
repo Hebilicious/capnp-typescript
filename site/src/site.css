@@ -1,27 +1,7 @@
-@font-face {
-  font-family: "Space Grotesk";
-  font-weight: 700;
-  font-display: optional;
-  src: url("@fontsource/space-grotesk/files/space-grotesk-latin-700-normal.woff2") format("woff2");
-}
-@font-face {
-  font-family: "Inter Variable";
-  font-weight: 100 900;
-  font-display: optional;
-  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2");
-}
-@font-face {
-  font-family: "JetBrains Mono";
-  font-weight: 400;
-  font-display: optional;
-  src: url("@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2") format("woff2");
-}
-@font-face {
-  font-family: "JetBrains Mono";
-  font-weight: 600;
-  font-display: optional;
-  src: url("@fontsource/jetbrains-mono/files/jetbrains-mono-latin-600-normal.woff2") format("woff2");
-}
+@import "@fontsource/space-grotesk/latin-700.css";
+@import "@fontsource-variable/inter/wght.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
 
 :root {
   --display: "Space Grotesk", Arial, sans-serif;

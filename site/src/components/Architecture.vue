@@ -10,7 +10,7 @@ const layers = [
   {
     title: "Wire & packing",
     link: "/docs/wire/",
-    summary: "Read 64-bit words in place across segments.",
+    summary: "Read and write 64-bit words across segments.",
     rows: [["Message", "Owns the segments and root pointer."], ["packCapnpFrame", "Compresses runs of zero bytes."]],
     color: "var(--signal)",
   },
