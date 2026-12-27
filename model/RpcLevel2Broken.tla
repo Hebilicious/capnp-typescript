@@ -4,31 +4,37 @@ EXTENDS RpcLevel2
 RestoreWrongOwner(caller) ==
     /\ connected
     /\ saved
+    /\ restoreCount < 3
     /\ caller /= sealedOwner
     /\ restoredBy' = caller
     /\ restoreOutcome' = "ok"
+    /\ restoreCount' = restoreCount + 1
     /\ UNCHANGED <<connected, saved, sealedOwner>>
 
 RestoreUnsaved(caller) ==
     /\ connected
     /\ ~saved
+    /\ restoreCount < 3
     /\ restoredBy' = caller
     /\ restoreOutcome' = "ok"
+    /\ restoreCount' = restoreCount + 1
     /\ UNCHANGED <<connected, saved, sealedOwner>>
 
 RestoreWhileDisconnected(caller) ==
     /\ ~connected
     /\ saved
+    /\ restoreCount < 3
     /\ caller = sealedOwner
     /\ restoredBy' = caller
     /\ restoreOutcome' = "ok"
+    /\ restoreCount' = restoreCount + 1
     /\ UNCHANGED <<connected, saved, sealedOwner>>
 
 MutateSealedOwner(newOwner) ==
     /\ saved
     /\ newOwner /= sealedOwner
     /\ sealedOwner' = newOwner
-    /\ UNCHANGED <<connected, saved, restoredBy, restoreOutcome>>
+    /\ UNCHANGED <<connected, saved, restoredBy, restoreOutcome, restoreCount>>
 
 BrokenRestoreRequiresOwner ==
     Init /\ [][Next \/ \E c \in Vats : RestoreWrongOwner(c)]_vars
