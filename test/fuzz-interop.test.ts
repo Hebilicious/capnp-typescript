@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import * as fc from "fast-check";
@@ -28,6 +27,12 @@ const srcWirePath = path.join(repoRoot, "src/wire.ts");
 const srcFramingPath = path.join(repoRoot, "src/framing.ts");
 const srcRpcTypesPath = path.join(repoRoot, "src/rpc-types.ts");
 const fastCheckEntry = import.meta.resolve("fast-check");
+
+function makeWorktreeScratchDir(prefix: string): string {
+  const tmpRoot = path.join(repoRoot, ".tmp");
+  mkdirSync(tmpRoot, { recursive: true });
+  return mkdtempSync(path.join(tmpRoot, prefix));
+}
 
 function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
   const args = ["convert", ...extraArgs, fromTo];
@@ -162,7 +167,7 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
 });
 
 test("spec-corpus.capnp edge-case corpus: boundaries, XOR defaults, deep trees, groups/unions, lists, multi-segment far/double-far, evolution, and canonicalization", () => {
-  const workDir = mkdtempSync(path.join(tmpdir(), "capnp-ts-corpus-"));
+  const workDir = makeWorktreeScratchDir("corpus-");
   try {
     compileSpecCorpus(workDir);
     const generated = readFileSync(path.join(workDir, "testdata/spec-corpus.capnp.ts"), "utf-8");
@@ -192,6 +197,12 @@ import {
 } from "./testdata/spec-corpus.capnp.ts";
 
 const schemaPath = ${JSON.stringify(schemaPath)};
+
+function makeWorktreeScratchDir(prefix: string): string {
+  const tmpRoot = path.join(repoRoot, ".tmp");
+  mkdirSync(tmpRoot, { recursive: true });
+  return mkdtempSync(path.join(tmpRoot, prefix));
+}
 
 function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
   const args = ["convert", ...extraArgs, fromTo];
@@ -523,7 +534,7 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
 });
 
 test("fast-check differential fuzzer: randomized compiled CorpusMessage parity against C++ capnp (unpacked, packed, canonical, multi-segment)", () => {
-  const workDir = mkdtempSync(path.join(tmpdir(), "capnp-ts-fuzz-"));
+  const workDir = makeWorktreeScratchDir("fuzz-");
   try {
     compileSpecCorpus(workDir);
     writeFileSync(
@@ -768,6 +779,42 @@ await fc.assert(
     assert.deepEqual(
       Message.fromBytes(cppUnpackedFromTs).getRoot(CorpusMessage).toJSON(),
       Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
+    );
+
+    const enumNames = ["foo", "bar", "baz", "qux", "corge"] as const;
+    const cppJsonRaw = new TextDecoder().decode(capnpConvert("binary:json", tsFrame, "CorpusMessage"));
+    const cppJson = JSON.parse(cppJsonRaw) as Record<string, unknown>;
+    assert.equal(cppJson.bFalse, sample.bFalse);
+    assert.equal(cppJson.bTrue, sample.bTrue);
+    assert.equal(cppJson.i8, sample.i8);
+    assert.equal(cppJson.u8, sample.u8);
+    assert.equal(cppJson.i16, sample.i16);
+    assert.equal(cppJson.u16, sample.u16);
+    assert.equal(cppJson.i32, sample.i32);
+    assert.equal(cppJson.u32, sample.u32);
+    assert.equal(cppJson.i64, sample.i64.toString());
+    assert.equal(cppJson.u64, sample.u64.toString());
+    assert.equal(cppJson.enumVal, enumNames[sample.enumVal]);
+    assert.equal(cppJson.textVal, sample.textVal);
+    assert.deepEqual(cppJson.dataVal, Array.from(sample.dataVal));
+    const cppSub = cppJson.sub as Record<string, unknown>;
+    assert.equal(cppSub.id, sample.sub.id.toString());
+    assert.equal(cppSub.tag, sample.sub.tag);
+    assert.equal(cppSub.flag, sample.sub.flag);
+    const cppOuter = cppJson.outerGroup as Record<string, unknown>;
+    assert.equal(cppOuter.gFlag, sample.gFlag);
+    assert.ok(sample.innerUnionKind in (cppOuter.innerUnion as Record<string, unknown>));
+    assert.ok(sample.topChoiceKind in (cppJson.topChoice as Record<string, unknown>));
+    assert.deepEqual(cppJson.boolList, sample.boolList);
+    assert.deepEqual(cppJson.int8List, sample.int8List);
+    assert.deepEqual(cppJson.uint16List, sample.uint16List);
+    assert.deepEqual(cppJson.int32List, sample.int32List);
+    assert.deepEqual(cppJson.int64List, sample.int64List.map((v) => v.toString()));
+    assert.deepEqual(cppJson.textList, sample.textList);
+    assert.equal((cppJson.subList as unknown[]).length, sample.subList.length);
+    assert.deepEqual(
+      (cppJson.ptrStructList as Array<Record<string, unknown>>).map((p) => p.label),
+      sample.ptrStructList,
     );
 
     // Upstream C++ capnp text:binary drops the sign bit of -0.0 and serialize-text.c++ splits messages on raw parens inside quoted literals.
