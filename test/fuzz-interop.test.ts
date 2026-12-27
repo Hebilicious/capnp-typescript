@@ -198,12 +198,6 @@ import {
 
 const schemaPath = ${JSON.stringify(schemaPath)};
 
-function makeWorktreeScratchDir(prefix: string): string {
-  const tmpRoot = path.join(repoRoot, ".tmp");
-  mkdirSync(tmpRoot, { recursive: true });
-  return mkdtempSync(path.join(tmpRoot, prefix));
-}
-
 function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
   const args = ["convert", ...extraArgs, fromTo];
   if (typeName !== undefined) args.push(schemaPath, typeName);
@@ -781,9 +775,53 @@ await fc.assert(
       Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
     );
 
+    const asRecord = (val: unknown): Readonly<Record<string, unknown>> => {
+      if (typeof val !== "object" || val === null || Array.isArray(val)) {
+        throw new Error(\`Expected JSON object, got \${typeof val}\`);
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val)) out[k] = v;
+      return out;
+    };
+    const asArray = (val: unknown): readonly unknown[] => {
+      if (!Array.isArray(val)) throw new Error(\`Expected JSON array, got \${typeof val}\`);
+      return val;
+    };
+    const assertJsonFloat = (actual: unknown, expected: number, isF32: boolean): void => {
+      if (expected === Number.POSITIVE_INFINITY) {
+        assert.equal(actual, "Infinity");
+      } else if (expected === Number.NEGATIVE_INFINITY) {
+        assert.equal(actual, "-Infinity");
+      } else {
+        assert.equal(typeof actual, "number");
+        const expNum = isF32 ? Math.fround(expected) : expected;
+        if (expNum === 0) {
+          assert.equal(actual, expNum);
+        } else if (typeof actual === "number") {
+          const tol = isF32 ? Math.max(Math.abs(expNum) * 1e-6, 1e-37) : Math.max(Math.abs(expNum) * 1e-12, 1e-300);
+          assert.ok(Math.abs(actual - expNum) <= tol, \`float mismatch: \${actual} vs \${expNum}\`);
+        }
+      }
+    };
+    const assertJsonSub = (
+      rawObj: unknown,
+      exp: { readonly id: bigint; readonly tag: string; readonly flag: boolean; readonly raw: Uint8Array; readonly nestedCount?: number; readonly nestedNote?: string },
+    ): void => {
+      const obj = asRecord(rawObj);
+      assert.equal(obj.id, exp.id.toString());
+      assert.equal(obj.tag, exp.tag);
+      assert.equal(obj.flag, exp.flag);
+      assert.deepEqual(obj.raw, Array.from(exp.raw));
+      if (exp.nestedCount !== undefined && exp.nestedNote !== undefined) {
+        const nested = asRecord(obj.nested);
+        assert.equal(nested.count, exp.nestedCount);
+        assert.equal(nested.note, exp.nestedNote);
+      }
+    };
+
     const enumNames = ["foo", "bar", "baz", "qux", "corge"] as const;
     const cppJsonRaw = new TextDecoder().decode(capnpConvert("binary:json", tsFrame, "CorpusMessage"));
-    const cppJson = JSON.parse(cppJsonRaw) as Record<string, unknown>;
+    const cppJson = asRecord(JSON.parse(cppJsonRaw));
     assert.equal(cppJson.bFalse, sample.bFalse);
     assert.equal(cppJson.bTrue, sample.bTrue);
     assert.equal(cppJson.i8, sample.i8);
@@ -794,28 +832,66 @@ await fc.assert(
     assert.equal(cppJson.u32, sample.u32);
     assert.equal(cppJson.i64, sample.i64.toString());
     assert.equal(cppJson.u64, sample.u64.toString());
+    assertJsonFloat(cppJson.f32, sample.f32, true);
+    assertJsonFloat(cppJson.f64, sample.f64, false);
     assert.equal(cppJson.enumVal, enumNames[sample.enumVal]);
     assert.equal(cppJson.textVal, sample.textVal);
     assert.deepEqual(cppJson.dataVal, Array.from(sample.dataVal));
-    const cppSub = cppJson.sub as Record<string, unknown>;
-    assert.equal(cppSub.id, sample.sub.id.toString());
-    assert.equal(cppSub.tag, sample.sub.tag);
-    assert.equal(cppSub.flag, sample.sub.flag);
-    const cppOuter = cppJson.outerGroup as Record<string, unknown>;
+    assertJsonSub(cppJson.sub, sample.sub);
+
+    const cppOuter = asRecord(cppJson.outerGroup);
     assert.equal(cppOuter.gFlag, sample.gFlag);
-    assert.ok(sample.innerUnionKind in (cppOuter.innerUnion as Record<string, unknown>));
-    assert.ok(sample.topChoiceKind in (cppJson.topChoice as Record<string, unknown>));
+    const cppInnerUnion = asRecord(cppOuter.innerUnion);
+    assert.ok(sample.innerUnionKind in cppInnerUnion);
+    if (sample.innerUnionKind === "emptyArm") assert.equal(cppInnerUnion.emptyArm, null);
+    else if (sample.innerUnionKind === "intArm") assert.equal(cppInnerUnion.intArm, sample.innerInt.toString());
+    else if (sample.innerUnionKind === "textArm") assert.equal(cppInnerUnion.textArm, sample.innerText);
+    else {
+      const dg = asRecord(cppInnerUnion.deepGroup);
+      assert.equal(dg.code, sample.deepCode);
+      assert.deepEqual(dg.payload, Array.from(sample.deepPayload));
+    }
+
+    const cppTopChoice = asRecord(cppJson.topChoice);
+    assert.ok(sample.topChoiceKind in cppTopChoice);
+    if (sample.topChoiceKind === "none") assert.equal(cppTopChoice.none, null);
+    else if (sample.topChoiceKind === "num") assertJsonFloat(cppTopChoice.num, sample.topNum, false);
+    else if (sample.topChoiceKind === "subArm") {
+      assertJsonSub(cppTopChoice.subArm, {
+        id: sample.topSub.id,
+        tag: sample.topSub.tag,
+        flag: sample.topSub.flag,
+        raw: sample.topSub.raw,
+      });
+    } else {
+      const ga = asRecord(cppTopChoice.groupArm);
+      assert.equal(ga.a, sample.topGroupA);
+      assert.equal(ga.b, sample.topGroupB);
+      assert.equal(ga.c, sample.topGroupC);
+    }
+
+    assert.equal(asArray(cppJson.voidList).length, sample.voidLen);
     assert.deepEqual(cppJson.boolList, sample.boolList);
     assert.deepEqual(cppJson.int8List, sample.int8List);
     assert.deepEqual(cppJson.uint16List, sample.uint16List);
     assert.deepEqual(cppJson.int32List, sample.int32List);
     assert.deepEqual(cppJson.int64List, sample.int64List.map((v) => v.toString()));
     assert.deepEqual(cppJson.textList, sample.textList);
-    assert.equal((cppJson.subList as unknown[]).length, sample.subList.length);
-    assert.deepEqual(
-      (cppJson.ptrStructList as Array<Record<string, unknown>>).map((p) => p.label),
-      sample.ptrStructList,
-    );
+    assert.deepEqual(cppJson.dataList, sample.dataList.map((d) => Array.from(d)));
+    assert.deepEqual(cppJson.nestedIntList, sample.nestedIntList);
+    const cppSubList = asArray(cppJson.subList);
+    assert.equal(cppSubList.length, sample.subList.length);
+    for (let i = 0; i < sample.subList.length; i++) {
+      const expectedSub = sample.subList[i];
+      if (expectedSub !== undefined) assertJsonSub(cppSubList[i], expectedSub);
+    }
+    assert.equal(asArray(cppJson.emptyList).length, sample.emptyLen);
+    assert.deepEqual(asArray(cppJson.bitStructList).map((x) => asRecord(x).flag), sample.bitStructList);
+    assert.deepEqual(asArray(cppJson.byteStructList).map((x) => asRecord(x).val), sample.byteStructList);
+    assert.deepEqual(asArray(cppJson.twoByteStructList).map((x) => asRecord(x).val), sample.twoByteStructList);
+    assert.deepEqual(asArray(cppJson.fourByteStructList).map((x) => asRecord(x).val), sample.fourByteStructList);
+    assert.deepEqual(asArray(cppJson.eightByteStructList).map((x) => asRecord(x).val), sample.eightByteStructList.map((v) => v.toString()));
+    assert.deepEqual(asArray(cppJson.ptrStructList).map((x) => asRecord(x).label), sample.ptrStructList);
 
     // Upstream C++ capnp text:binary drops the sign bit of -0.0 and serialize-text.c++ splits messages on raw parens inside quoted literals.
     const hasNegZero = Object.is(sample.f32, -0) || Object.is(sample.f64, -0) || Object.is(sample.topNum, -0);
