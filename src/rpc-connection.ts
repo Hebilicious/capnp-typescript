@@ -188,6 +188,18 @@ export interface RpcVatHooks {
   ) => { readonly result: RpcJoinHostResult; readonly cancel: () => void };
 }
 
+export type RpcTraceEvent =
+  | { readonly kind: "sendCall"; readonly questionId: number; readonly onlyPromisePipeline: boolean; readonly isPipelined: boolean }
+  | { readonly kind: "serverReturn"; readonly answerId: number; readonly exportIds: readonly number[]; readonly finalized: boolean; readonly expRefs: Readonly<Record<number, number>> }
+  | { readonly kind: "clientReceiveReturn"; readonly questionId: number; readonly importIds: readonly number[]; readonly canceled: boolean; readonly onlyPromisePipeline: boolean }
+  | { readonly kind: "clientFinish"; readonly questionId: number; readonly releaseResultCaps: boolean }
+  | { readonly kind: "serverFinish"; readonly answerId: number; readonly releaseResultCaps: boolean; readonly finalized: boolean; readonly expRefs: Readonly<Record<number, number>> }
+  | { readonly kind: "clientReleaseImport"; readonly importId: number; readonly localRefs: number; readonly remoteRefs: number; readonly sentReleaseCount: number }
+  | { readonly kind: "serverReleaseExport"; readonly exportId: number; readonly referenceCount: number; readonly remainingRefCount: number }
+  | { readonly kind: "embargoStart"; readonly embargoId: number }
+  | { readonly kind: "embargoLift"; readonly embargoId: number }
+  | { readonly kind: "close"; readonly openExports: number; readonly openImports: number; readonly openAnswers: number };
+
 export interface RpcConnectionOptions {
   readonly bootstrap?: RpcCapability | undefined;
   readonly limits?: CapnpLimits | undefined;
@@ -196,6 +208,7 @@ export interface RpcConnectionOptions {
   readonly peerVatId?: Uint8Array | undefined;
   readonly localVatId?: Uint8Array | undefined;
   readonly vatHooks?: RpcVatHooks | undefined;
+  readonly onTrace?: ((event: RpcTraceEvent) => void) | undefined;
 }
 
 export type ClientRefMeta =
@@ -796,6 +809,7 @@ export class RpcConnection {
   readonly peerVatId: Uint8Array | undefined;
   readonly localVatId: Uint8Array;
   private readonly vatHooks: RpcVatHooks | undefined;
+  private readonly onTrace: ((event: RpcTraceEvent) => void) | undefined;
 
   private nextQuestionId = 1;
   private nextExportId = 1;
@@ -826,6 +840,7 @@ export class RpcConnection {
     this.onRestoreCallback = options?.onRestore;
     this.peerVatId = options?.peerVatId;
     this.vatHooks = options?.vatHooks;
+    this.onTrace = options?.onTrace;
     this.localVatId = options?.localVatId ?? options?.vatHooks?.localVatId ?? randomBytes(16);
 
     this.importFinalizer = typeof FinalizationRegistry !== "undefined"
@@ -1127,6 +1142,14 @@ export class RpcConnection {
       } catch {
       }
     }
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "close",
+        openExports: this.exports.size,
+        openImports: this.imports.size,
+        openAnswers: this.answers.size,
+      });
+    }
     this.answers.clear();
 
     for (const exp of this.exports.values()) {
@@ -1225,11 +1248,20 @@ export class RpcConnection {
     return entry;
   }
 
+  private snapshotExportRefs(): Readonly<Record<number, number>> {
+    const out: Record<number, number> = {};
+    for (const [id, entry] of this.exports) {
+      out[id] = entry.refCount;
+    }
+    return out;
+  }
+
   private releaseExport(id: number, count: number): void {
     const entry = this.exports.get(id);
     if (entry === undefined) return;
     entry.refCount -= count;
-    if (entry.refCount <= 0) {
+    const remaining = entry.refCount;
+    if (remaining <= 0) {
       this.exports.delete(id);
       this.capToExportId.delete(entry.cap);
       this.vineLinks.delete(id);
@@ -1237,6 +1269,14 @@ export class RpcConnection {
         entry.cap.onRelease?.();
       } catch {
       }
+    }
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "serverReleaseExport",
+        exportId: id,
+        referenceCount: count,
+        remainingRefCount: Math.max(0, remaining),
+      });
     }
   }
 
@@ -1260,12 +1300,29 @@ export class RpcConnection {
       const refsToRelease = entry.remoteRefs;
       const resolved = entry.resolvedTo;
       this.imports.delete(importId);
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "clientReleaseImport",
+          importId,
+          localRefs: 0,
+          remoteRefs: 0,
+          sentReleaseCount: refsToRelease,
+        });
+      }
       this.sendRelease(importId, refsToRelease);
       if (resolved?.kind === "import") {
         this.releaseImportLocal(resolved.importId);
       } else if (resolved?.kind === "ref") {
         resolved.ref.release();
       }
+    } else if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "clientReleaseImport",
+        importId,
+        localRefs: entry.localRefs,
+        remoteRefs: entry.remoteRefs,
+        sentReleaseCount: 0,
+      });
     }
   }
 
@@ -1319,20 +1376,20 @@ export class RpcConnection {
     const meta = clientRefMetaMap.get(cap);
     if (meta === undefined) return cap;
     if (meta.kind === "local") return meta.cap;
-    if (meta.kind === "import") {
-      const cloned = meta.connection._cloneImportClientRef(meta.importId);
+    if (meta.kind === "import" && meta.connection === this) {
+      const cloned = this._cloneImportClientRef(meta.importId);
       if (cloned !== undefined) {
         answer.retainedResultRefs.push(cloned);
         return cloned;
       }
       return cap;
     }
-    if (meta.kind === "promised") {
+    if (meta.kind === "promised" && meta.connection === this) {
       const resolved = meta.getResolvedRef();
       if (resolved !== undefined && resolved !== null) {
         return this.retainExportedCap(resolved, answer);
       }
-      const cloned = meta.connection._clonePromisedClientRef(meta.questionId, meta.transform);
+      const cloned = this._clonePromisedClientRef(meta.questionId, meta.transform);
       if (cloned !== undefined) {
         answer.retainedResultRefs.push(cloned);
         return cloned;
@@ -1596,7 +1653,17 @@ export class RpcConnection {
       });
     }
 
+    const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
+    if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
+      this.onTrace({
+        kind: "serverReturn",
+        answerId: answer.id,
+        exportIds: exportedIdsSnapshot,
+        finalized: !this.answers.has(answer.id),
+        expRefs: this.snapshotExportRefs(),
+      });
+    }
   }
 
   private handleCall(call: RpcCall): void {
@@ -1943,7 +2010,17 @@ export class RpcConnection {
       }
     }
 
+    const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
+    if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
+      this.onTrace({
+        kind: "serverReturn",
+        answerId: answer.id,
+        exportIds: exportedIdsSnapshot,
+        finalized: !this.answers.has(answer.id),
+        expRefs: this.snapshotExportRefs(),
+      });
+    }
   }
 
   private finishAnswerException(answer: AnswerEntry, error: Error): void {
@@ -1980,7 +2057,17 @@ export class RpcConnection {
       }
     }
 
+    const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
+    if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
+      this.onTrace({
+        kind: "serverReturn",
+        answerId: answer.id,
+        exportIds: exportedIdsSnapshot,
+        finalized: !this.answers.has(answer.id),
+        expRefs: this.snapshotExportRefs(),
+      });
+    }
   }
 
   private drainAnswerQueues(answer: AnswerEntry): void {
@@ -2022,9 +2109,27 @@ export class RpcConnection {
     }
     if (!answer.done) {
       answer.abortController.abort();
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "serverFinish",
+          answerId: answer.id,
+          releaseResultCaps: finish.releaseResultCaps,
+          finalized: false,
+          expRefs: this.snapshotExportRefs(),
+        });
+      }
       return;
     }
     this.finalizeFinishedAnswer(answer);
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "serverFinish",
+        answerId: answer.id,
+        releaseResultCaps: finish.releaseResultCaps,
+        finalized: true,
+        expRefs: this.snapshotExportRefs(),
+      });
+    }
   }
 
   private handleRelease(exportId: number, referenceCount: number): void {
@@ -2043,6 +2148,9 @@ export class RpcConnection {
       queued: [],
     };
     this.pendingEmbargoes.set(embargoId, embargo);
+    if (this.onTrace !== undefined) {
+      this.onTrace({ kind: "embargoStart", embargoId });
+    }
     this.sendRpcMessage({
       kind: "disembargo",
       disembargo: {
@@ -2119,6 +2227,9 @@ export class RpcConnection {
     if (embargo === undefined) return;
     this.pendingEmbargoes.delete(embargoId);
     embargo.lifted = true;
+    if (this.onTrace !== undefined) {
+      this.onTrace({ kind: "embargoLift", embargoId });
+    }
     const queued = embargo.queued.splice(0, embargo.queued.length);
     for (const item of queued) {
       if (item.canceled) {
@@ -2264,7 +2375,7 @@ export class RpcConnection {
   private handleDisembargo(disembargo: RpcDisembargo): void {
     const ctx = disembargo.context;
     if (ctx.kind === "receiverLoopback") {
-      this.liftEmbargo(ctx.embargoId);
+      this.enqueueDelivery(() => this.liftEmbargo(ctx.embargoId));
       return;
     }
 
@@ -2752,6 +2863,9 @@ export class RpcConnection {
           requireEarlyCancellationWorkaround: false,
         },
       });
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "clientFinish", questionId, releaseResultCaps });
+      }
     };
 
     const body = ret.body;
@@ -2759,6 +2873,15 @@ export class RpcConnection {
       case "results": {
         if (question.releasedResultCaps) {
           this.questions.delete(questionId);
+          if (this.onTrace !== undefined) {
+            this.onTrace({
+              kind: "clientReceiveReturn",
+              questionId,
+              importIds: [],
+              canceled: true,
+              onlyPromisePipeline: question.onlyPromisePipeline,
+            });
+          }
           const err = new RpcExceptionError("Call canceled.", RpcExceptionType.FAILED);
           question.error = err;
           question.reject(err);
@@ -2792,6 +2915,22 @@ export class RpcConnection {
         this.questions.delete(questionId);
         question.resolvedCapRefs = caps;
         question.resolvedRoot = results.content;
+
+        if (this.onTrace !== undefined) {
+          const importIds: number[] = [];
+          for (const desc of results.capTable) {
+            if (desc.kind === "senderHosted" || desc.kind === "senderPromise") {
+              importIds.push(desc.id);
+            }
+          }
+          this.onTrace({
+            kind: "clientReceiveReturn",
+            questionId,
+            importIds,
+            canceled: false,
+            onlyPromisePipeline: question.onlyPromisePipeline,
+          });
+        }
 
         // Resolve promised refs before sending Finish so any needed Disembargo travels before Finish!
         for (const listener of question.resolvedListeners) listener();
@@ -2978,6 +3117,9 @@ export class RpcConnection {
           requireEarlyCancellationWorkaround: false,
         },
       });
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "clientFinish", questionId: entry.id, releaseResultCaps: true });
+      }
       if (entry.onlyPromisePipeline) {
         this.questions.delete(entry.id);
         const cancelErr = new RpcExceptionError("Call canceled.", RpcExceptionType.FAILED);
@@ -3044,6 +3186,14 @@ export class RpcConnection {
         onlyPromisePipeline,
       },
     });
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "sendCall",
+        questionId,
+        onlyPromisePipeline,
+        isPipelined: target.kind === "promisedAnswer",
+      });
+    }
     return this.makeQuestionHandle(entry, options?.signal);
   }
 

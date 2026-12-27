@@ -424,6 +424,17 @@ interface VatJoinBucket {
 
 const connectionToVatMap = new WeakMap<RpcConnection, Vat>();
 
+export type VatTraceEvent =
+  | { readonly kind: "l3:provide"; readonly providerVat: string; readonly recipientVat: string; readonly nonce: string; readonly matchedPendingAccept: boolean; readonly waitingEmbargo: boolean; readonly provideQKeyLive: boolean }
+  | { readonly kind: "l3:accept"; readonly recipientVat: string; readonly providerVat: string; readonly nonce: string; readonly embargo: boolean; readonly outcome: "pending" | "delivered" | "waitingEmbargo" | "duplicateRejected"; readonly provideQKeyLive: boolean }
+  | { readonly kind: "l3:disembargoProvide"; readonly providerVat: string; readonly nonce: string; readonly delivered: boolean; readonly provideQKeyLive: boolean }
+  | { readonly kind: "l3:releaseVine"; readonly nonce: string }
+  | { readonly kind: "l3:cancelProvide"; readonly nonce: string; readonly provideQKeyLive: boolean }
+  | { readonly kind: "l4:joinPart"; readonly joinId: number; readonly partNum: number; readonly partCount: number; readonly targetObjId: number; readonly bucketSize: number; readonly provisionCreated: boolean }
+  | { readonly kind: "l4:joinPartRejected"; readonly joinId: number; readonly partNum: number }
+  | { readonly kind: "l4:joinAccept"; readonly joinId: number; readonly succeeded: boolean }
+  | { readonly kind: "l4:joinCancel"; readonly joinId: number };
+
 export interface VatOptions {
   readonly bootstrap?: RpcCapability | undefined;
   readonly limits?: CapnpLimits | undefined;
@@ -431,6 +442,7 @@ export interface VatOptions {
   readonly persistentRegistry?: PersistentRegistry | undefined;
   readonly enableThirdPartyHandoff?: boolean | undefined;
   readonly onClose?: (() => void) | undefined;
+  readonly onTrace?: ((event: VatTraceEvent) => void) | undefined;
 }
 
 export class Vat {
@@ -441,6 +453,7 @@ export class Vat {
   private readonly onRestoreHandler: ((sturdyRef: Pointer, context: RpcRestoreContext) => Promise<RpcCapability> | RpcCapability) | undefined;
   private readonly enableThirdPartyHandoff: boolean;
   private readonly onCloseCallback: (() => void) | undefined;
+  private readonly onTrace: ((event: VatTraceEvent) => void) | undefined;
 
   private readonly connections = new Map<string, RpcConnection>();
   private readonly pendingConnects = new Map<string, Promise<RpcConnection>>();
@@ -462,6 +475,7 @@ export class Vat {
     this.limits = options?.limits;
     this.enableThirdPartyHandoff = options?.enableThirdPartyHandoff ?? true;
     this.onCloseCallback = options?.onClose;
+    this.onTrace = options?.onTrace;
 
     const registry = options?.persistentRegistry;
     const customRestore = options?.onRestore;
@@ -717,6 +731,13 @@ export class Vat {
     releaseVine: () => void,
   ): RpcClientRef {
     const { hostVatId, providerVatId, nonce } = readThirdPartyCapId(thirdPartyCapIdPtr);
+    const nonceHex = this.onTrace !== undefined ? bytesToHex(nonce) : "";
+    const finishVine = () => {
+      releaseVine();
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "l3:releaseVine", nonce: nonceHex });
+      }
+    };
     const existingConn = this.getConnection(hostVatId);
     if (existingConn !== undefined) {
       const acceptHandle = existingConn._sendAccept(
@@ -725,11 +746,11 @@ export class Vat {
       );
       void acceptHandle.promise.then(
         (res) => {
-          releaseVine();
+          finishVine();
           res.release();
         },
         () => {
-          releaseVine();
+          finishVine();
         },
       );
       return acceptHandle.ref;
@@ -742,11 +763,11 @@ export class Vat {
       );
       void acceptHandle.promise.then(
         (res) => {
-          releaseVine();
+          finishVine();
           res.release();
         },
         () => {
-          releaseVine();
+          finishVine();
         },
       );
       return acceptHandle.ref;
@@ -796,12 +817,26 @@ export class Vat {
     const payload: ProvisionPayload = { kind: "cap", cap };
     const alreadyDisembargoed = this.disembargoedKeys.has(key);
     const pendingAccept = this.pendingAccepts.get(key);
+    const providerLabel = this.onTrace !== undefined ? vatIdToString(providerVatId) : "";
+    const recipientLabel = this.onTrace !== undefined ? vatIdToString(recipientVatId) : "";
+    const nonceHex = this.onTrace !== undefined ? bytesToHex(nonce) : "";
 
     if (pendingAccept !== undefined) {
       this.pendingAccepts.delete(key);
       if (!pendingAccept.embargo || alreadyDisembargoed) {
         this.disembargoedKeys.delete(key);
         this.provideQuestionKeys.delete(qKey);
+        if (this.onTrace !== undefined) {
+          this.onTrace({
+            kind: "l3:provide",
+            providerVat: providerLabel,
+            recipientVat: recipientLabel,
+            nonce: nonceHex,
+            matchedPendingAccept: true,
+            waitingEmbargo: false,
+            provideQKeyLive: this.provideQuestionKeys.has(qKey),
+          });
+        }
         pendingAccept.resolve(payload);
         resolveProvide();
         return { promise, cancel: () => {} };
@@ -816,6 +851,17 @@ export class Vat {
         pendingAccept,
       };
       this.provisions.set(key, record);
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "l3:provide",
+          providerVat: providerLabel,
+          recipientVat: recipientLabel,
+          nonce: nonceHex,
+          matchedPendingAccept: true,
+          waitingEmbargo: true,
+          provideQKeyLive: this.provideQuestionKeys.has(qKey),
+        });
+      }
     } else {
       const record: ProvisionRecord = {
         key,
@@ -826,6 +872,17 @@ export class Vat {
         rejectProvide,
       };
       this.provisions.set(key, record);
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "l3:provide",
+          providerVat: providerLabel,
+          recipientVat: recipientLabel,
+          nonce: nonceHex,
+          matchedPendingAccept: false,
+          waitingEmbargo: false,
+          provideQKeyLive: this.provideQuestionKeys.has(qKey),
+        });
+      }
     }
 
     return {
@@ -836,6 +893,13 @@ export class Vat {
           this.provisions.delete(key);
           this.provideQuestionKeys.delete(qKey);
           this.disembargoedKeys.delete(key);
+          if (this.onTrace !== undefined) {
+            this.onTrace({
+              kind: "l3:cancelProvide",
+              nonce: nonceHex,
+              provideQKeyLive: this.provideQuestionKeys.has(qKey),
+            });
+          }
           current.pendingAccept?.reject(new RpcExceptionError("Provide canceled.", RpcExceptionType.FAILED));
           rejectProvide(new RpcExceptionError("Provide canceled.", RpcExceptionType.FAILED));
         }
@@ -879,12 +943,18 @@ export class Vat {
       const joinKey = this.joinProvisionKey(parsed.joinId, parsed.keyHash, parsed.secret);
       const cap = this.joinProvisions.get(joinKey);
       if (cap === undefined) {
+        if (this.onTrace !== undefined) {
+          this.onTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: false });
+        }
         return {
           promise: Promise.reject(new RpcExceptionError("Unknown or invalid Join provision.", RpcExceptionType.FAILED)),
           cancel: () => {},
         };
       }
       this.joinProvisions.delete(joinKey);
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: true });
+      }
       return {
         promise: Promise.resolve({ kind: "cap", cap }),
         cancel: () => {},
@@ -899,6 +969,10 @@ export class Vat {
       };
     }
 
+    const recipientLabel = this.onTrace !== undefined ? vatIdToString(recipientVatId) : "";
+    const providerLabel = this.onTrace !== undefined ? vatIdToString(parsed.providerVatId) : "";
+    const nonceHex = this.onTrace !== undefined ? bytesToHex(parsed.nonce) : "";
+
     const key = this.provisionKey(parsed.providerVatId, recipientVatId, parsed.nonce);
     const existing = this.provisions.get(key);
     if (existing !== undefined) {
@@ -908,6 +982,17 @@ export class Vat {
           this.provideQuestionKeys.delete(existing.provideQuestionKey);
         }
         this.disembargoedKeys.delete(key);
+        if (this.onTrace !== undefined) {
+          this.onTrace({
+            kind: "l3:accept",
+            recipientVat: recipientLabel,
+            providerVat: providerLabel,
+            nonce: nonceHex,
+            embargo,
+            outcome: "delivered",
+            provideQKeyLive: existing.provideQuestionKey !== undefined && this.provideQuestionKeys.has(existing.provideQuestionKey),
+          });
+        }
         existing.resolveProvide?.();
         return {
           promise: Promise.resolve(existing.payload),
@@ -915,6 +1000,17 @@ export class Vat {
         };
       }
       if (existing.pendingAccept !== undefined) {
+        if (this.onTrace !== undefined) {
+          this.onTrace({
+            kind: "l3:accept",
+            recipientVat: recipientLabel,
+            providerVat: providerLabel,
+            nonce: nonceHex,
+            embargo,
+            outcome: "duplicateRejected",
+            provideQKeyLive: existing.provideQuestionKey !== undefined && this.provideQuestionKeys.has(existing.provideQuestionKey),
+          });
+        }
         return {
           promise: Promise.reject(new RpcExceptionError("Duplicate Accept for provision.", RpcExceptionType.FAILED)),
           cancel: () => {},
@@ -928,6 +1024,17 @@ export class Vat {
       });
       promise.catch(() => {});
       existing.pendingAccept = { embargo: true, resolve: resolveAccept, reject: rejectAccept };
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "l3:accept",
+          recipientVat: recipientLabel,
+          providerVat: providerLabel,
+          nonce: nonceHex,
+          embargo: true,
+          outcome: "waitingEmbargo",
+          provideQKeyLive: existing.provideQuestionKey !== undefined && this.provideQuestionKeys.has(existing.provideQuestionKey),
+        });
+      }
       return {
         promise,
         cancel: () => {
@@ -940,6 +1047,17 @@ export class Vat {
     }
 
     if (this.pendingAccepts.has(key)) {
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "l3:accept",
+          recipientVat: recipientLabel,
+          providerVat: providerLabel,
+          nonce: nonceHex,
+          embargo,
+          outcome: "duplicateRejected",
+          provideQKeyLive: false,
+        });
+      }
       return {
         promise: Promise.reject(new RpcExceptionError("Duplicate Accept for provision.", RpcExceptionType.FAILED)),
         cancel: () => {},
@@ -955,6 +1073,17 @@ export class Vat {
     promise.catch(() => {});
     const pending: PendingAcceptRecord = { embargo, resolve: resolveAccept, reject: rejectAccept };
     this.pendingAccepts.set(key, pending);
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "l3:accept",
+        recipientVat: recipientLabel,
+        providerVat: providerLabel,
+        nonce: nonceHex,
+        embargo,
+        outcome: "pending",
+        provideQKeyLive: false,
+      });
+    }
 
     return {
       promise,
@@ -974,6 +1103,7 @@ export class Vat {
     const key = this.provideQuestionKeys.get(qKey);
     if (key === undefined) return;
     this.disembargoedKeys.add(key);
+    const nonceHex = key.split(":").at(-1) ?? "";
 
     const record = this.provisions.get(key);
     if (record === undefined) return;
@@ -984,8 +1114,25 @@ export class Vat {
       this.provisions.delete(key);
       this.provideQuestionKeys.delete(qKey);
       this.disembargoedKeys.delete(key);
+      if (this.onTrace !== undefined) {
+        this.onTrace({
+          kind: "l3:disembargoProvide",
+          providerVat: vatIdToString(providerVatId),
+          nonce: nonceHex,
+          delivered: true,
+          provideQKeyLive: this.provideQuestionKeys.has(qKey),
+        });
+      }
       pa.resolve(record.payload);
       record.resolveProvide?.();
+    } else if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "l3:disembargoProvide",
+        providerVat: vatIdToString(providerVatId),
+        nonce: nonceHex,
+        delivered: false,
+        provideQKeyLive: this.provideQuestionKeys.has(qKey),
+      });
     }
   }
 
@@ -1003,6 +1150,9 @@ export class Vat {
       || keyPart.partNum >= keyPart.partCount
       || keyPart.share.byteLength === 0
     ) {
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
+      }
       throw new RpcExceptionError("Invalid JoinKeyPart parameters.", RpcExceptionType.FAILED);
     }
     const objId = getCapabilityIdentityId(canonicalCap);
@@ -1021,6 +1171,9 @@ export class Vat {
       || bucket.shareLength !== keyPart.share.byteLength
       || bucket.receivedParts.has(keyPart.partNum)
     ) {
+      if (this.onTrace !== undefined) {
+        this.onTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
+      }
       throw new RpcExceptionError("Conflicting or duplicate JoinKeyPart.", RpcExceptionType.FAILED);
     }
     const seq = bucket.nextSeq++;
@@ -1039,6 +1192,17 @@ export class Vat {
       this.joinProvisions.set(createdJoinProvisionKey, canonicalCap);
       this.joinBuckets.delete(bucketKey);
     }
+    if (this.onTrace !== undefined) {
+      this.onTrace({
+        kind: "l4:joinPart",
+        joinId: keyPart.joinId,
+        partNum: keyPart.partNum,
+        partCount: keyPart.partCount,
+        targetObjId: objId,
+        bucketSize: this.joinBuckets.get(bucketKey)?.receivedParts.size ?? 0,
+        provisionCreated: createdJoinProvisionKey !== undefined,
+      });
+    }
 
     return {
       result: {
@@ -1050,6 +1214,9 @@ export class Vat {
         this.joinBuckets.delete(bucketKey);
         if (createdJoinProvisionKey !== undefined) {
           this.joinProvisions.delete(createdJoinProvisionKey);
+        }
+        if (this.onTrace !== undefined) {
+          this.onTrace({ kind: "l4:joinCancel", joinId: keyPart.joinId });
         }
       },
     };
