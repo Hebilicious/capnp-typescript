@@ -28,6 +28,7 @@ packages {
     ".claude/**"
     ".github/**"
     ".moon/**"
+    "model/**"
     "scripts/**"
     "testdata/**"
     "test/**"

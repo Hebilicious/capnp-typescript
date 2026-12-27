@@ -61,7 +61,7 @@ tasks:
 
   test:
     deps: ["gen-test-schemas"]
-    description: "Run unit, Node transport, WebSocket, and C++ capnp framing/RPC interop tests."
+    description: "Run unit, Node transport, WebSocket, TLA+ trace conformance, and C++ capnp framing/RPC interop tests."
     command: "node"
     args: ["--test", "test/*.test.ts"]
     inputs:
@@ -69,6 +69,16 @@ tasks:
       - "test/**/*.ts"
       - "test/cpp-interop/**/*"
       - "testdata/**/*"
+      - "model/**/*"
+      - "package.json"
+
+  model:
+    description: "Model-check Level 1-4 RPC TLA+ specs and broken variants with everystate."
+    command: "node"
+    args: ["scripts/check-models.ts"]
+    inputs:
+      - "model/**/*"
+      - "scripts/check-models.ts"
       - "package.json"
 
   test-pack:
@@ -92,11 +102,12 @@ tasks:
       - "package.json"
 
   verify:
-    description: "Run all build, lint, typecheck, test, interop, bundle/tarball, and release config checks."
+    description: "Run all build, lint, typecheck, model, test, interop, bundle/tarball, and release config checks."
     deps:
       - "build"
       - "typecheck"
       - "lint"
+      - "model"
       - "test"
       - "test-pack"
       - "check-kazix"
