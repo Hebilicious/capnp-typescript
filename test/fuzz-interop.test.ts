@@ -140,7 +140,6 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
     assert.equal(Message.fromBytes(cppReencoded).getRootStruct().getText(0), text);
   }
 
-  // Embedded NUL must be rejected on setText
   const badWrite = new Message();
   const ws = badWrite.initRootStruct(ObjectSize.fromWords(0, 1));
   assert.throws(
@@ -148,7 +147,6 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
     (err: unknown) => err instanceof CapnpWireError && err.code === "invalid-argument",
   );
 
-  // Embedded NUL inside raw wire bytes must be rejected on getText
   const rawMsg = new Message();
   const rs = rawMsg.initRootStruct(ObjectSize.fromWords(0, 1));
   const rawList = rs.getPointer(0).initList(ElementSize.BYTE, 6);
@@ -207,14 +205,12 @@ function capnpDecode(typeName: string, bytes: Uint8Array): string {
 }
 
 function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRoundTrip = true): Uint8Array {
-  // Canonicalization byte-for-byte parity
   const tsCanonFrame = canonicalizeFrame(frame);
   const tsCanonFlat = canonicalizeFlat(frame);
   const cppCanonFlat = capnpConvert("binary:canonical", frame);
   assert.deepEqual(tsCanonFlat, cppCanonFlat, \`canonicalizeFlat mismatch for \${typeName}\`);
   assert.deepEqual(tsCanonFrame.subarray(8), cppCanonFlat, \`canonicalizeFrame payload mismatch for \${typeName}\`);
 
-  // Packed framing bidirectional parity
   const tsPacked = packCapnpFrame(frame);
   assert.deepEqual(unpackCapnpFrame(tsPacked), frame, \`TS unpack of TS packed failed for \${typeName}\`);
   const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
@@ -234,13 +230,11 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     return cppUnpackedFromTs;
   }
 
-  // Text decode -> C++ re-encode -> canonical parity
   const cppReencoded = capnpConvert("text:binary", text, typeName);
   assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat, \`re-encoded canonical mismatch for \${typeName}\`);
   return cppReencoded;
 }
 
-// 1. All XOR defaults on empty DefaultsAll struct
 {
   const m = new Message();
   const d = m.initRoot(DefaultsAll);
@@ -272,7 +266,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.equal(d.getUnionWithDefault().getFirst(), 555);
   assertParityWithCpp("DefaultsAll", m.toBytes());
 
-  // Override defaults to zero/opposite values, verify XOR encoding against C++
   const m2 = new Message();
   const d2 = m2.initRoot(DefaultsAll);
   d2.setBoolField(false);
@@ -303,7 +296,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.equal(readBack.getUnionWithDefault().getGrouped().getGy(), false);
 }
 
-// 2. All primitive boundary values + IEEE 754 specials (-0.0, NaN, +/-Infinity, subnormals)
 {
   const float32Subnormal = Math.fround(1.401298464324817e-45);
   const float64Subnormal = 5e-324;
@@ -343,7 +335,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     f64List.set(4, Number.MAX_VALUE);
     f64List.set(5, -Number.MAX_VALUE);
 
-    // Word-boundary bit list (130 bits > 2 words)
     const bl = c.initBoolList(130);
     for (let i = 0; i < 130; i++) bl.set(i, (i % 3 === 0) || (i === 129));
     c.initVoidList(7);
@@ -371,7 +362,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     ptrs.get(0).setLabel("first");
     ptrs.get(1).setLabel("second-🚀");
 
-    // Deeply nested tree + group inside union + union inside group
     const tree = c.initTree();
     tree.setLabel("root");
     tree.setWeight(-0.0);
@@ -425,7 +415,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     assert.equal(back.getTopChoice().getGroupArm().getB(), "group-in-union");
   }
 
-  // NaN float32/float64 round-trip + canonicalization parity with C++
   const nanMsg = new Message();
   const nc = nanMsg.initRoot(CorpusMessage);
   nc.setF32(Number.NaN);
@@ -437,7 +426,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.equal(Number.isNaN(nanBack.getF64()), true);
 }
 
-// 3. C++-generated multi-segment (--segment-size=2) far & double-far pointer message read + canonicalized by TS
 {
   const cppMultiSeg = capnpConvert(
     "text:binary",
@@ -454,7 +442,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.equal(root.getSubList().get(1).getFlag(), false);
   assert.deepEqual(canonicalizeFlat(cppMultiSeg), capnpConvert("binary:canonical", cppMultiSeg));
 
-  // Verify PackedStreamFrameDecoder across fragmented chunks on both TS-packed and C++-packed multi-segment bytes
   const tsPackedMulti = packCapnpFrame(cppMultiSeg);
   const dec1 = new PackedStreamFrameDecoder();
   const out1: Uint8Array[] = [];
@@ -474,9 +461,7 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.deepEqual(canonicalizeFlat(out2[0] ?? new Uint8Array(0)), capnpConvert("binary:canonical", cppMultiSeg));
 }
 
-// 4. Schema evolution: V1 writer -> V2 reader AND V2 writer -> V1 reader (both TS and C++)
 {
-  // Older writer (EvolveOld with inline ByteOnlyStruct list) -> Newer reader (EvolveNew with EvolveNewItem composite list)
   const v1Msg = new Message();
   const v1 = v1Msg.initRoot(EvolveOld);
   v1.setA(777);
@@ -503,7 +488,6 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     assert.equal(asV2.getItems().get(1).getVal(), -34);
   }
 
-  // Newer writer (EvolveNew) -> Older reader (EvolveOld)
   const v2Msg = new Message();
   const v2 = v2Msg.initRoot(EvolveNew);
   v2.setA(888);
@@ -755,12 +739,10 @@ await fc.assert(
 
     const tsFrame = msg.toBytes();
 
-    // 1. Canonicalization byte-for-byte parity with C++ capnp convert binary:canonical
     const cppCanon = capnpConvert("binary:canonical", tsFrame);
     assert.deepEqual(canonicalizeFlat(tsFrame), cppCanon);
     assert.deepEqual(canonicalizeFrame(tsFrame).subarray(8), cppCanon);
 
-    // 2. Packed framing bidirectional parity with C++ capnp + fragmented streaming decoder
     const tsPacked = packCapnpFrame(tsFrame);
     assert.deepEqual(unpackCapnpFrame(tsPacked), tsFrame);
     const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
@@ -777,7 +759,6 @@ await fc.assert(
     assert.equal(streamed.length, 1);
     assert.deepEqual(streamed[0], tsUnpackedFromCpp);
 
-    // 3. C++ decode (--packed & unpacked) parity + compiled round-trip equality
     const cppText = capnpDecode(tsFrame);
     const cppTextPacked = execFileSync("capnp", ["decode", "--packed", schemaPath, "CorpusMessage"], {
       input: Buffer.from(tsPacked),
@@ -789,9 +770,7 @@ await fc.assert(
       Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
     );
 
-    // 4. Verify C++ decode -> C++ re-encode round-trip via text:binary (skipping -0.0 where C++
-    // text encoder drops the sign bit, and skipping '(' / ')' inside Data/Text where upstream C++
-    // serialize-text.c++ splits messages by raw paren count without skipping quoted literals).
+    // Upstream C++ capnp text:binary drops the sign bit of -0.0 and serialize-text.c++ splits messages on raw parens inside quoted literals.
     const hasNegZero = Object.is(sample.f32, -0) || Object.is(sample.f64, -0) || Object.is(sample.topNum, -0);
     const hasQuotedParen = /"[^"]*[()][^"]*"/u.test(cppText);
     if (!hasNegZero && !hasQuotedParen) {
@@ -838,12 +817,10 @@ test("fast-check differential fuzzer: randomized multi-segment framing and packe
       }
       const frame = msg.toBytes();
 
-      // Canonicalization parity
       const cppCanon = capnpConvert("binary:canonical", frame);
       assert.deepEqual(canonicalizeFlat(frame), cppCanon);
       assert.deepEqual(canonicalizeFrame(frame).subarray(8), cppCanon);
 
-      // Unpacked stream chunking
       const unpackedDec = new StreamFrameDecoder();
       const unpackedOut: Uint8Array[] = [];
       for (let i = 0; i < frame.byteLength; i += sample.chunkSize) {
@@ -852,7 +829,6 @@ test("fast-check differential fuzzer: randomized multi-segment framing and packe
       assert.equal(unpackedOut.length, 1);
       assert.deepEqual(unpackedOut[0], frame);
 
-      // Packed parity against C++
       const tsPacked = packCapnpFrame(frame);
       assert.deepEqual(unpackCapnpFrame(tsPacked), frame);
       const cppUnpacked = capnpConvert("packed:binary", tsPacked);
