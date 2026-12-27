@@ -378,7 +378,6 @@ test("Level 3 TLA+ conformance: real 3-Vat Provide-first, Accept-first, and emba
 
     try {
       bobTargetRef = bob.bootstrap("vAlice");
-      // Warm Bob -> Alice connection
       const warmRes = await bobTargetRef.call(IFACE_TARGET, 0, (r) => {
         initStructAtPtr(r, new ObjectSize(0, 1)).setText(0, "warm");
       }).promise;
@@ -528,7 +527,6 @@ test("Level 3 TLA+ conformance: unauthorized Accept, duplicate Accept, and cance
 
     await new Promise<void>((r) => queueMicrotask(() => queueMicrotask(r)));
 
-    // Unauthorized Eve tries to accept Bob's provision meant for Carol
     const eveAccept = eveConn._sendAccept((ptr) => {
       const s = ptr.initStruct(ObjectSize.fromWords(1, 2));
       s.setUint32(0, 0);
@@ -536,7 +534,6 @@ test("Level 3 TLA+ conformance: unauthorized Accept, duplicate Accept, and cance
       s.setData(1, nonce);
     }, false);
 
-    // Carol sends embargoed accept, then duplicate accept
     const carolAccept1 = carolConn._sendAccept((ptr) => {
       const s = ptr.initStruct(ObjectSize.fromWords(1, 2));
       s.setUint32(0, 0);
@@ -552,7 +549,6 @@ test("Level 3 TLA+ conformance: unauthorized Accept, duplicate Accept, and cance
 
     await assert.rejects(() => carolAccept2.promise, /Duplicate Accept/u);
 
-    // Cancel Provide before disembargo; both Carol's pending accept and provide clean up
     provideHandle.cancel();
     await assert.rejects(() => carolAccept1.promise, /Provide canceled/u);
     eveAccept.cancel();
@@ -703,7 +699,6 @@ test("Level 4 TLA+ conformance: real Vat Join equivalence, split targets, and in
   await runJoinScenario(true);
   await runJoinScenario(false);
 
-  // Invalid / duplicate JoinKeyPart rejection trace
   const { cluster } = createMemoryVatCluster(["vHost", "vCaller"]);
   const invalidEvents: VatTraceEvent[] = [];
   const target: RpcCapability = {
@@ -717,7 +712,6 @@ test("Level 4 TLA+ conformance: real Vat Join equivalence, split targets, and in
   try {
     const conn = await caller.connect("vHost");
     const boot = conn.bootstrap();
-    // Wait for bootstrap to resolve to an importedCap before sending multiple Join calls
     const warm = await boot.call(0x1n, 0, (r) => { initStructAtPtr(r, new ObjectSize(0, 0)); }).promise;
     warm.release();
     const wireTarget = conn._getMessageTargetForRef(boot);
