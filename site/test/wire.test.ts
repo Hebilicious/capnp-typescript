@@ -9,23 +9,32 @@ import {
   runPipelined,
   runTrueSequential,
 } from "../src/wire.ts";
+import type { ChainDepth } from "../src/wire.ts";
 
-test("live capnp-typescript comparison proves 3 round trips sequential vs 1 round trip pipelined", async () => {
-  const seq = await runTrueSequential();
-  const pipe = await runPipelined();
+test("live capnp-typescript scales sequential RTT with chain depth (2/3/4) while pipelined stays 1 RTT", async () => {
+  const cases: readonly [ChainDepth, string][] = [
+    [2, "album:tokyo-2026:42-photos"],
+    [3, "photo:sunset.avif:4096x2160.avif"],
+    [4, "https://cdn.capnp.dev/tokyo-2026/sunset.avif?sig=9f2a"],
+  ];
 
-  assert.equal(seq.roundTrips, 3);
-  assert.equal(pipe.roundTrips, 1);
-  assert.equal(seq.errorText, null);
-  assert.equal(pipe.errorText, null);
-  assert.equal(seq.photoText, "photo:sunset.avif:4096x2160.avif");
-  assert.equal(pipe.photoText, seq.photoText);
-  assert.ok(pipe.totalPackedBytes < pipe.totalUnpackedBytes);
+  for (const [depth, expected] of cases) {
+    const seq = await runTrueSequential("tokyo-2026", depth);
+    const pipe = await runPipelined("tokyo-2026", depth);
+
+    assert.equal(seq.roundTrips, depth);
+    assert.equal(pipe.roundTrips, 1);
+    assert.equal(seq.errorText, null);
+    assert.equal(pipe.errorText, null);
+    assert.equal(seq.photoText, expected);
+    assert.equal(pipe.photoText, expected);
+    assert.ok(pipe.totalPackedBytes < pipe.totalUnpackedBytes);
+  }
 });
 
 test("live capnp-typescript propagates forbidden album error in 1 RTT when pipelined vs 2 RTT sequential", async () => {
-  const seq = await runTrueSequential("forbidden");
-  const pipe = await runPipelined("forbidden");
+  const seq = await runTrueSequential("forbidden", 4);
+  const pipe = await runPipelined("forbidden", 4);
 
   assert.equal(seq.roundTrips, 2);
   assert.equal(pipe.roundTrips, 1);

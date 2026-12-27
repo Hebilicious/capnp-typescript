@@ -4,24 +4,26 @@ description: "Zero-dependency Cap'n Proto serialization, schema compiler, and Le
 ---
 
 <script setup>
-import { ref } from "vue";
+import { ref, shallowRef } from "vue";
 import Architecture from "../src/components/Architecture.vue";
 import Breaker from "../src/components/Breaker.vue";
+import HeroStack from "../src/components/HeroStack.vue";
 import PipelineDemo from "../src/components/PipelineDemo.vue";
 const album = ref("tokyo-2026");
+const pipeline = shallowRef();
 </script>
 
 <section class="hero">
   <div class="hero-copy">
     <p class="version"><span>v%CAPNP_TYPESCRIPT_VERSION%</span> capnp-typescript</p>
-    <h1>Cap’n Proto <br>for <em>TypeScript</em></h1>
+    <h1>Cap’n Proto <br><span>for </span><em>TypeScript</em></h1>
     <p class="lead">Zero-dependency serialization, a schema compiler and Level 1–4 RPC in pure TypeScript. Runs in browsers, Workers, Deno, Bun and Node.js.</p>
     <div class="actions">
       <a class="primary" href="/docs/">Read the docs <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-6-6 6 6-6 6"/></svg></a>
       <button type="button" class="install" aria-label="Copy install command"><code>pnpm add capnp-typescript</code><span aria-live="polite"></span></button>
     </div>
   </div>
-  <img class="engine" src="/stack.svg" width="800" height="600" fetchpriority="high" alt="Exploded view of a TypeScript chip, 64-bit words and wire segments on an RPC circuit board">
+  <HeroStack :result="pipeline" />
 </section>
 
 <ul class="capabilities" aria-label="Package features">
@@ -33,7 +35,7 @@ const album = ref("tokyo-2026");
   <li>C++ interop verified</li>
 </ul>
 
-<PipelineDemo v-model:album="album" />
+<PipelineDemo v-model:album="album" v-on:pipeline="pipeline = $event" />
 
 <section class="example">
 <div>

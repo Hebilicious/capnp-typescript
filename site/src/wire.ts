@@ -15,6 +15,9 @@ import { readRpcMessage } from "capnp-typescript/rpc-schema";
 
 const IFACE_GALLERY = 0x90a1b2c3d4e50001n;
 const IFACE_ALBUM = 0x90a1b2c3d4e50002n;
+const IFACE_PHOTO = 0x90a1b2c3d4e50003n;
+
+export type ChainDepth = 2 | 3 | 4;
 
 export interface WireFrameRecord {
   readonly direction: "c->s" | "s->c";
@@ -27,6 +30,7 @@ export interface WireFrameRecord {
 
 export interface PipelineRunResult {
   readonly mode: "sequential" | "pipelined";
+  readonly depth: ChainDepth;
   readonly roundTrips: number;
   readonly photoText: string | null;
   readonly errorText: string | null;
@@ -74,20 +78,36 @@ function describeRpcFrame(frame: Uint8Array): string {
 }
 
 function createGalleryBootstrap(): RpcCapability {
-  const albumCap: RpcCapability = {
+  const makePhotoCap = (name: string): RpcCapability => ({
+    call: (ifaceId, methodId) => {
+      if (ifaceId !== IFACE_PHOTO || methodId !== 0) {
+        throw new RpcExceptionError("Unknown photo method.");
+      }
+      return {
+        build: (root) => {
+          const out = initStructAtPtr(root, new ObjectSize(0, 1));
+          out.setText(0, `https://cdn.capnp.dev/${name}?sig=9f2a`);
+        },
+      };
+    },
+  });
+
+  const makeAlbumCap = (albumName: string): RpcCapability => ({
     call: (ifaceId, methodId, params) => {
       if (ifaceId !== IFACE_ALBUM || methodId !== 0) {
         throw new RpcExceptionError("Unknown album method.");
       }
       const name = readRootStruct(params).getText(0);
+      const photoCap = makePhotoCap(`${albumName}/${name}`);
       return {
-        build: (root) => {
-          const out = initStructAtPtr(root, new ObjectSize(0, 1));
-          out.setText(0, `photo:${name}:4096x2160.avif`);
+        build: (root, exportCap) => {
+          const out = initStructAtPtr(root, new ObjectSize(0, 2));
+          writeInterfaceField(out, 0, exportCap(photoCap));
+          out.setText(1, `photo:${name}:4096x2160.avif`);
         },
       };
     },
-  };
+  });
 
   return {
     call: (ifaceId, methodId, params) => {
@@ -98,10 +118,12 @@ function createGalleryBootstrap(): RpcCapability {
       if (albumName === "forbidden") {
         throw new RpcExceptionError("Album access denied.");
       }
+      const albumCap = makeAlbumCap(albumName);
       return {
         build: (root, exportCap) => {
-          const out = initStructAtPtr(root, new ObjectSize(0, 1));
+          const out = initStructAtPtr(root, new ObjectSize(0, 2));
           writeInterfaceField(out, 0, exportCap(albumCap));
+          out.setText(1, `album:${albumName}:42-photos`);
         },
       };
     },
@@ -174,6 +196,7 @@ function createRecordedTransportPair(): {
 
 function summarizeFrames(
   mode: "sequential" | "pipelined",
+  depth: ChainDepth,
   frames: readonly WireFrameRecord[],
   photoText: string | null,
   errorText: string | null,
@@ -185,6 +208,7 @@ function summarizeFrames(
 
   return {
     mode,
+    depth,
     roundTrips: rtts,
     photoText,
     errorText,
@@ -194,7 +218,7 @@ function summarizeFrames(
   };
 }
 
-export async function runPipelined(albumName = "tokyo-2026"): Promise<PipelineRunResult> {
+export async function runPipelined(albumName = "tokyo-2026", depth: ChainDepth = 3): Promise<PipelineRunResult> {
   const photoName = "sunset.avif";
   const pair = createRecordedTransportPair();
   const server = new RpcConnection(pair.server, { bootstrap: createGalleryBootstrap() });
@@ -206,43 +230,59 @@ export async function runPipelined(albumName = "tokyo-2026"): Promise<PipelineRu
       const s = initStructAtPtr(root, new ObjectSize(0, 1));
       s.setText(0, albumName);
     });
-    const album = albumCall.pipeline(0);
-    const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
+    const album = depth >= 3 ? albumCall.pipeline(0) : undefined;
+    const photoCall = album?.call(IFACE_ALBUM, 0, (root) => {
       const s = initStructAtPtr(root, new ObjectSize(0, 1));
       s.setText(0, photoName);
+    });
+    const photo = depth >= 4 && photoCall !== undefined ? photoCall.pipeline(0) : undefined;
+    const urlCall = photo?.call(IFACE_PHOTO, 0, (root) => {
+      initStructAtPtr(root, new ObjectSize(0, 0));
     });
 
     let photoText: string | null = null;
     let errorText: string | null = null;
 
-    try {
-      const photoRes = await photoCall.promise;
-      photoText = readRootStruct(photoRes.content).getText(0);
-      photoRes.release();
-    } catch (error) {
-      errorText = error instanceof Error ? error.message : String(error);
-    }
-
-    try {
-      const albumRes = await albumCall.promise;
-      albumRes.release();
-    } catch (error) {
-      if (errorText === null) {
+    if (urlCall !== undefined) {
+      try {
+        const res = await urlCall.promise;
+        photoText = readRootStruct(res.content).getText(0);
+        res.release();
+      } catch (error) {
         errorText = error instanceof Error ? error.message : String(error);
       }
     }
 
-    album.release();
+    if (photoCall !== undefined) {
+      try {
+        const res = await photoCall.promise;
+        if (depth === 3) photoText = readRootStruct(res.content).getText(1);
+        res.release();
+      } catch (error) {
+        if (errorText === null) errorText = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    try {
+      const res = await albumCall.promise;
+      if (depth === 2) photoText = readRootStruct(res.content).getText(1);
+      res.release();
+    } catch (error) {
+      if (errorText === null) errorText = error instanceof Error ? error.message : String(error);
+    }
+
+    photo?.release();
+    album?.release();
     gallery.release();
 
-    return summarizeFrames("pipelined", pair.frames, photoText, errorText);
+    return summarizeFrames("pipelined", depth, pair.frames, photoText, errorText);
   } finally {
     client.close();
     server.close();
   }
 }
 
-export async function runTrueSequential(albumName = "tokyo-2026"): Promise<PipelineRunResult> {
+export async function runTrueSequential(albumName = "tokyo-2026", depth: ChainDepth = 3): Promise<PipelineRunResult> {
   const photoName = "sunset.avif";
   const pair = createRecordedTransportPair();
   const server = new RpcConnection(pair.server, { bootstrap: createGalleryBootstrap() });
@@ -262,16 +302,32 @@ export async function runTrueSequential(albumName = "tokyo-2026"): Promise<Pipel
 
     try {
       const albumRes = await albumCall.promise;
-      const album = albumRes.getCap(0);
-      if (album === null) throw new Error("Missing album capability.");
-      const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
-        const s = initStructAtPtr(root, new ObjectSize(0, 1));
-        s.setText(0, photoName);
-      });
-      const photoRes = await photoCall.promise;
-      photoText = readRootStruct(photoRes.content).getText(0);
-      photoRes.release();
-      album.release();
+      if (depth === 2) {
+        photoText = readRootStruct(albumRes.content).getText(1);
+      } else {
+        const album = albumRes.getCap(0);
+        if (album === null) throw new Error("Missing album capability.");
+        const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
+          const s = initStructAtPtr(root, new ObjectSize(0, 1));
+          s.setText(0, photoName);
+        });
+        const photoRes = await photoCall.promise;
+        if (depth === 3) {
+          photoText = readRootStruct(photoRes.content).getText(1);
+        } else {
+          const photoCap = photoRes.getCap(0);
+          if (photoCap === null) throw new Error("Missing photo capability.");
+          const urlCall = photoCap.call(IFACE_PHOTO, 0, (root) => {
+            initStructAtPtr(root, new ObjectSize(0, 0));
+          });
+          const urlRes = await urlCall.promise;
+          photoText = readRootStruct(urlRes.content).getText(0);
+          urlRes.release();
+          photoCap.release();
+        }
+        photoRes.release();
+        album.release();
+      }
       albumRes.release();
     } catch (error) {
       errorText = error instanceof Error ? error.message : String(error);
@@ -279,7 +335,7 @@ export async function runTrueSequential(albumName = "tokyo-2026"): Promise<Pipel
 
     gallery.release();
 
-    return summarizeFrames("sequential", pair.frames, photoText, errorText);
+    return summarizeFrames("sequential", depth, pair.frames, photoText, errorText);
   } finally {
     client.close();
     server.close();
@@ -287,7 +343,7 @@ export async function runTrueSequential(albumName = "tokyo-2026"): Promise<Pipel
 }
 
 export async function captureOpenAlbumFrame(album = "tokyo-2026"): Promise<Uint8Array> {
-  const res = await runPipelined(album);
+  const res = await runPipelined(album, 3);
   const callFrame = res.frames.find((f) => f.direction === "c->s" && f.kind.startsWith("Call(q=2"));
   if (callFrame === undefined) throw new Error("Failed to capture Call frame.");
   return callFrame.raw;

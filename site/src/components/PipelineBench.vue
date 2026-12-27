@@ -1,62 +1,29 @@
 <script setup lang="ts" vapor>
-import { computed, onUnmounted, shallowRef, watch } from "vue";
-import { steps, type Pulse } from "../pipeline.ts";
+import { computed } from "vue";
+import { steps, type Mode, type Pulse } from "../pipeline.ts";
+import type { ChainDepth } from "../wire.ts";
 
-defineProps<{ pulses: readonly Pulse[]; denied: boolean }>();
-
-const parts = [
-  { name: "Client vat", x: 202, y: 72, detail: "The client asks for the gallery, opens an album, then reads a photo." },
-  { name: "Network gap", x: 525, y: 117, detail: "Each request and its reply cross this gap. Choose a preset to set the round-trip time." },
-  { name: "Gallery bootstrap", x: 843, y: 92, detail: "Bootstrap gets the gallery capability. The client can call openAlbum on the promised gallery." },
-  { name: "Album export table", x: 952, y: 150, detail: "The gallery exports an album capability in pointer slot 0. A forbidden album returns an exception instead." },
-  { name: "Photo store", x: 894, y: 268, detail: "The album handles readPhoto and returns the photo descriptor as text." },
-  { name: "Promise resolution slot", x: 738, y: 310, detail: "albumCall.pipeline(0) targets the future album. The server resolves that slot before dispatching readPhoto." },
-] as const;
-type Part = typeof parts[number];
-const hovered = shallowRef<Part>();
-const focused = shallowRef<Part>();
-const selected = computed(() => hovered.value ?? focused.value);
-
-function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape") return;
-  hovered.value = undefined;
-  focused.value = undefined;
-}
-
-function clearHover(part: Part): void {
-  if (hovered.value === part) hovered.value = undefined;
-}
-
-function clearFocus(part: Part): void {
-  if (focused.value === part) focused.value = undefined;
-}
-
-watch(selected, (current, _prev, onCleanup) => {
-  if (current === undefined || typeof document === "undefined") return;
-  document.addEventListener("keydown", onKeydown);
-  onCleanup(() => document.removeEventListener("keydown", onKeydown));
-});
-onUnmounted(() => {
-  if (typeof document !== "undefined") document.removeEventListener("keydown", onKeydown);
-});
+const props = defineProps<{ depth: ChainDepth; latency: number; pulses: readonly Pulse[]; denied: boolean }>();
+const emit = defineEmits<{ launch: [mode: Mode] }>();
+const calls = computed(() => steps.slice(0, props.depth));
+const burst = computed(() => props.pulses.findLast((pulse) => pulse.mode === "pipelined"));
+const pending = computed(() => burst.value !== undefined && burst.value.progress < 1 && !burst.value.returning);
 
 function rail(index: number): string {
-  return `translate(${145 - 24 * index} ${38 + 44 * index})`;
+  const y = 2 + (index + .5) * 130 / props.depth;
+  return `translate(${25 - .44 * y} ${y})`;
 }
 
 function packet(pulse: Pulse): string {
-  const x = 6 + 462 * pulse.progress;
-  const y = pulse.returning ? 5 : -5;
-  return `translate(${x} ${y}) scale(${pulse.returning ? -1 : 1} 1)`;
+  const margin = pulse.frames.length * 12;
+  const x = 151 + margin + (344 - 2 * margin) * pulse.progress;
+  return `translate(${x} ${pulse.returning ? 4 : -4}) scale(${pulse.returning ? -1 : 1} 1)`;
 }
 </script>
 
 <template>
-  <div class="bench-labels" aria-hidden="true">
-    <span>Client vat</span><span>Network gap</span><span>Server vat</span>
-  </div>
   <div class="bench">
-    <svg viewBox="0 0 1060 430" fill="none" stroke-linejoin="round" aria-hidden="true">
+    <svg viewBox="0 0 1060 290" fill="none" stroke-linejoin="round" role="group" aria-label="RPC calls between two vats">
       <defs>
         <linearGradient id="lid" x2=".78" y2=".95">
           <stop stop-color="#3a618e"/><stop offset=".52" stop-color="#1c3458"/><stop offset="1" stop-color="#112344"/>
@@ -81,10 +48,6 @@ function packet(pulse: Pulse): string {
         <pattern id="keys" width="10" height="7" patternUnits="userSpaceOnUse">
           <rect width="8" height="5" rx=".8" fill="#4c73a6" stroke="#8cb8f0" stroke-width=".5"/>
         </pattern>
-        <pattern id="vents" width="6" height="12" patternUnits="userSpaceOnUse">
-          <path d="M1 1v9" stroke="#060d21" stroke-width="3"/>
-        </pattern>
-        <path id="base" d="M9 0H850Q863 0 857 11L759 188Q754 198 744 198H-100Q-112 198-107 188L-6 7Q-2 0 9 0Z"/>
         <g id="screw">
           <ellipse rx="5" ry="3.2" fill="#061227" stroke="#51709c"/>
           <path d="M-2 1 2-1" stroke="#85a6d6"/>
@@ -100,17 +63,6 @@ function packet(pulse: Pulse): string {
           <path d="M-6-8v-6l15-16h10v6L4-8Z" fill="#502b26" stroke="#f49a47"/>
           <path d="M-6-14H4l15-16H9Z" fill="#ffc067" stroke="#ffcf90"/>
           <path d="m1-16 9-10m-4 10 9-10" stroke="#9a4616" stroke-width="2"/>
-        </g>
-        <g id="rack-slot">
-          <rect width="65" height="13" rx="2" fill="#071429" stroke="#5073a6"/>
-          <path d="M6 4h25M6 8h16" stroke="#5b88bd" stroke-width="1.6"/>
-          <path d="M49 6.5h3m4 0h3" stroke="currentColor" stroke-width="3"/>
-        </g>
-        <g id="drive">
-          <path d="M-46 0v22a46 15 0 0 0 92 0V0Z" fill="url(#steel)" stroke="#5076ac"/>
-          <ellipse rx="46" ry="15" fill="url(#lid)" stroke="#85b2ec"/>
-          <path d="M-46 5a46 15 0 0 0 92 0" stroke="#478cff" stroke-width="2"/>
-          <path d="M-33 19l5 2m4 1 5 1" stroke="#71f6ff" stroke-width="2"/>
         </g>
         <g id="socket">
           <path d="M0 0h98l21-37H21Z" fill="url(#lid)" stroke="#7da5d9"/>
@@ -128,209 +80,157 @@ function packet(pulse: Pulse): string {
           <path d="M0-8l5 3-5 3m7-6 5 3-5 3m4 4-5 3 5 3m-7-6-5 3 5 3" stroke="currentColor" stroke-width="1.8"/>
         </g>
         <g id="packet">
-          <path d="M-8-5H6l5 5-5 5H-8l4-5z" fill="white" stroke="currentColor" stroke-width="2"/>
+          <path d="M-10-7H5l7 7-7 7H-10l5-7z" fill="white" stroke="currentColor" stroke-width="2"/>
         </g>
+        <path id="base" d="M109 0H1026Q1038 0 1033 11L953 179Q949 187 940 187H27Q16 187 21 176L99 8Q103 0 109 0Z"/>
       </defs>
-      <g transform="matrix(1 .125 0 1 155 92)">
-        <use href="#base" y="34" fill="#010510" opacity=".65"/>
-        <path d="M-108 192v22q0 10 9 10H744q10 0 16-10l97-177q2-4 2-8V6" fill="url(#steel)" stroke="#4f6f9f"/>
-        <path d="M-108 193v12q0 9 9 9H744q10 0 16-10l97-177" stroke="#070d1f" stroke-width="5"/>
-        <path d="M-105 207q1 6 7 6H744q10 0 16-10l97-177" stroke="#35598b" stroke-width="1.6"/>
-        <path d="M-72 206h12m5 0h12m5 0h12m5 0h12M617 206h97" stroke="#408dff" stroke-width="4"/>
-        <path d="M618 206h36" stroke="#70f6ff" stroke-width="3"/>
-        <use href="#base" fill="url(#board)" stroke="#7199cc" stroke-width="1.6"/>
-        <use href="#base" fill="url(#holes)"/>
-        <path d="M6 6h841L744 192H-100Z" stroke="#3a6395"/>
-        <use href="#screw" x="10" y="10"/><use href="#screw" x="838" y="10"/>
-        <use href="#screw" x="-92" y="186"/><use href="#screw" x="738" y="186"/>
-        <rect x="66" y="186" width="475" height="8" fill="url(#ticks)"/>
-        <path d="M168 8h455M64 192h477" stroke="#5281b4" stroke-width="1.5"/>
-        <g stroke="#3d6195" stroke-width="1.5">
-          <path d="M116 15h19l33 18h452l24-19M109 21h19l31 19M76 53h16l28 17h60M55 67h31l25 15h49M56 73h26l25 15h53M-5 134h95m-105 6H80l12 8h104m-210-2h90l12 8h88"/>
-          <path d="M670 52h67l11-18M663 58h78l10-17M650 74h45l16-10h57m-130 17h60l15-10h81M620 114h205m-212 7h187m-200 8h183"/>
-        </g>
-        <g transform="translate(1 -46)">
-          <path d="M-36 113h143l24-42H-12Z" fill="#101e39" stroke="#6d94c7"/>
-          <path d="M-36 113v8h143v-8Z" fill="url(#steel)" stroke="#496b9f"/>
-          <path d="M107 113v8l24-42v-8Z" fill="#0b1731" stroke="#577aa8"/>
-          <path d="M29 79h61l-8 12H21Z" fill="#223e63" stroke="#5482b8"/>
-          <path d="M43 58h28v25H43Z" fill="url(#steel)" stroke="#5475a7"/>
-          <path d="M-4 1 4-12h119L115 1Z" fill="url(#lid)" stroke="#91b4e0"/>
-          <path d="M115 1v70l8-13v-70Z" fill="#13213f" stroke="#6391bf"/>
-          <rect x="-4" width="119" height="72" rx="5" fill="url(#body)" stroke="#90aed6" stroke-width="1.5"/>
-          <rect x="3" y="6" width="105" height="56" rx="3" fill="url(#screen)" stroke="#4774ab"/>
-          <path d="M11 13h4m4 0h4m4 0h4" stroke="#5d9bff" stroke-width="3"/>
-          <path d="M12 24h19m4 0h20M17 31h33m3 0h8M17 38h12m4 0h17M12 47h7" stroke="#70bdff" stroke-width="2.5"/>
-          <path d="M18 53h33m11-21h11l4 8 7-18 7 30 5-15h8" stroke="#3ce6ff" stroke-width="2"/>
-          <path d="M92 67h9" stroke="#34d399" stroke-width="2.5"/>
-          <g transform="translate(-4 90) skewX(-29)">
-            <rect width="98" height="27" rx="2" fill="#0b1224" stroke="#76a5dd"/>
-            <rect x="4" y="4" width="91" height="19" fill="url(#keys)"/>
+      <g class="vat-labels" text-anchor="middle">
+        <text x="174" y="23">CLIENT VAT</text>
+        <path d="M246 18H398M662 18H794" stroke="#54719e" stroke-dasharray="3 5"/>
+        <text x="530" y="23">NETWORK GAP · {{ latency }} ms RTT</text>
+        <text x="877" y="23">SERVER VAT</text>
+      </g>
+      <g transform="matrix(1 .032 0 1 0 37)">
+        <g class="chassis">
+          <path d="M20 181v18q0 11 10 11h909q11 0 15-10l79-166q2-4 2-9V7" fill="url(#steel)" stroke="#5778a5"/>
+          <path d="M21 187v7q0 6 9 6h910q9 0 13-8l82-172" stroke="#070d1f" stroke-width="6"/>
+          <path d="M21 192q0 8 9 8h910q9 0 13-8l82-172" stroke="#35598b" stroke-width="1.6"/>
+          <path d="M52 194h12m5 0h12m5 0h12m5 0h12M790 194h117" stroke="#408dff" stroke-width="4"/>
+          <path d="M790 194h42" stroke="#77f6ff" stroke-width="3"/>
+          <use href="#base" fill="url(#board)" stroke="#7199cc" stroke-width="1.5"/>
+          <use href="#base" fill="url(#holes)"/>
+          <path d="M106 7h920L946 181H28Z" stroke="#3a6395"/>
+          <use href="#screw" x="110" y="12"/><use href="#screw" x="1015" y="12"/>
+          <use href="#screw" x="40" y="174"/><use href="#screw" x="939" y="174"/>
+          <rect x="202" y="176" width="475" height="8" fill="url(#ticks)"/>
+          <path d="M254 7h499M202 182h474" stroke="#5281b4" stroke-width="1.5"/>
+          <g stroke="#3d6195" stroke-width="1.5">
+            <path d="M116 15h19l33 18h452l24-19M109 21h19l31 19M76 53h16l28 17h60M74 67h31l25 15h49M72 73h26l25 15h53M58 120h95m-98 6h120l12 8h104m-236-2h112l12 8h88"/>
+            <path d="M670 52h67l11-18M663 58h78l10-17M650 74h45l16-10h57m-130 17h60l15-10h81M620 114h205m-212 7h187m-200 8h183"/>
           </g>
         </g>
-        <g transform="translate(-36 133)">
-          <path d="M0 0h92l20-36H20Z" fill="url(#lid)" stroke="#6d99cc"/>
-          <path d="M0 0h92v9H0Zm92 0 20-36v9L92 9Z" fill="#102342" stroke="#4a70ac"/>
-          <rect x="14" y="-30" width="65" height="24" fill="url(#vents)" transform="skewX(-29)"/>
-          <path d="M31-14h18m-13-5h28" stroke="#ffad66" stroke-width="3"/>
+        <g class="client">
+          <g transform="translate(104 8) scale(1.02)">
+            <path d="M-36 113h143l24-42H-12Z" fill="#101e39" stroke="#6d94c7"/>
+            <path d="M-36 113v8h143v-8Z" fill="url(#steel)" stroke="#496b9f"/>
+            <path d="M107 113v8l24-42v-8Z" fill="#0b1731" stroke="#577aa8"/>
+            <path d="M29 79h61l-8 12H21Z" fill="#223e63" stroke="#5482b8"/>
+            <path d="M43 58h28v25H43Z" fill="url(#steel)" stroke="#5475a7"/>
+            <path d="M-4 1 4-12h119L115 1Z" fill="url(#lid)" stroke="#91b4e0"/>
+            <path d="M115 1v70l8-13v-70Z" fill="#13213f" stroke="#6391bf"/>
+            <rect x="-4" width="119" height="72" rx="5" fill="url(#body)" stroke="#90aed6" stroke-width="1.5"/>
+            <rect x="3" y="6" width="105" height="56" rx="3" fill="url(#screen)" stroke="#4774ab"/>
+            <path d="M11 13h4m4 0h4m4 0h4" stroke="#5d9bff" stroke-width="3"/>
+            <path d="M12 24h19m4 0h20M17 31h33m3 0h8M17 38h12m4 0h17M12 47h7" stroke="#70bdff" stroke-width="2.5"/>
+            <path d="M18 53h33m11-21h11l4 8 7-18 7 30 5-15h8" stroke="#3ce6ff" stroke-width="2"/>
+            <path d="M92 67h9" stroke="#34d399" stroke-width="2.5"/>
+            <g transform="translate(-4 90) skewX(-29)">
+              <rect width="98" height="27" rx="2" fill="#0b1224" stroke="#76a5dd"/>
+              <rect x="4" y="4" width="91" height="19" fill="url(#keys)"/>
+            </g>
+          </g>
+          <use href="#socket" x="66" y="161"/>
         </g>
-        <use href="#socket" x="-73" y="167"/>
-        <g v-for="(step, index) in steps" :key="step" :transform="rail(index)"
-          class="track" :class="{ skipped: denied && index === 2, moving: pulses.some(p => p.mode === 'sequential' && p.step === index) }">
-          <path d="M0-10H480V11H0Z" fill="#0b1022" stroke="#526a94"/>
-          <path d="M6-5H478M6 5H478" stroke="#ff7326" stroke-width="6" opacity=".17"/>
-          <path d="M6-5H478M6 5H478" stroke="currentColor" stroke-width="2" stroke-dasharray="26 3"/>
-          <path d="M13 1h447" stroke="#734631"/>
-          <path v-if="index < 2" d="M15 5H0L-18 39" fill="none" stroke="#ff8a3d" stroke-width="2.5"/>
-          <use href="#direction" x="87"/><use href="#direction" x="231"/><use href="#direction" x="396"/>
-          <use href="#port"/><use href="#port" x="474"/>
-          <use href="#gate" x="32" class="latch"/>
-          <text x="64" y="-15" class="engraved">{{ index + 1 }}. {{ step }} ⇄</text>
-          <path v-if="denied && index === 2" d="m23-10 19 20m-19 0 19-20" stroke="#ff9d8b" stroke-width="5"/>
-        </g>
-        <g class="express" transform="translate(67 173)">
-          <path d="M-31-13H509V11H-31Z" fill="#0b2562" stroke="#4e96ff" stroke-width="2"/>
-          <path d="M-30 0H508" stroke="#216aff" stroke-width="17"/>
-          <path d="M-30-5H508M-30 5H508" stroke="currentColor" stroke-width="3"/>
-          <path d="M-30 0H508" stroke="#98f8ff" stroke-width="1"/>
-          <use v-for="n in 5" :key="n" href="#direction" :x="n * 87 - 38"/>
-          <use href="#port" x="-29"/><use href="#port" x="494"/>
-          <text x="64" y="-17" class="engraved">Bootstrap + openAlbum + readPhoto</text>
-        </g>
-        <g transform="translate(636 32)">
-          <path d="M0 0h95l22-40H22Z" fill="#172f55" stroke="#597fb0"/>
-          <path d="M0 0h95v12H0Zm95 0 22-40v12L95 12Z" fill="url(#body)" stroke="#5079a9"/>
-          <path d="M6-7v-89h81v89Z" fill="url(#body)" stroke="#84a7d0"/>
-          <path d="M87-96l19-34v89L87-7Z" fill="#09172e" stroke="#557cad"/>
-          <path d="M6-96 25-130h81L87-96Z" fill="url(#lid)" stroke="#8db2dc"/>
-          <path d="M22-105h57l9-16H31Z" fill="#1a2b4b" stroke="#5c84b3"/>
-          <path d="M26-109h48m-45-5h48m-45-5h48" stroke="#426292"/>
-          <use href="#rack-slot" x="14" y="-87" color="#72aaff"/>
-          <use href="#rack-slot" x="14" y="-68" color="#72aaff"/>
-          <use href="#rack-slot" x="14" y="-49" color="#34d399"/>
-          <use href="#rack-slot" x="14" y="-30" color="#ffad66"/>
-          <path d="M95-40v-37m5 27v-37" stroke="#385985" stroke-width="2.5"/>
-        </g>
-        <g transform="translate(730 64)">
-          <rect y="-93" width="84" height="94" rx="3" fill="url(#body)" stroke="#7499c6"/>
-          <path d="M84-93 103-127V-33L84 1Z" fill="#0d1a37" stroke="#5779ae"/>
-          <path d="M0-93 19-127h84L84-93Z" fill="url(#lid)" stroke="#83acd8"/>
-          <path d="M15-102h60l8-14H23Z" fill="#0f2343" stroke="#5380b3"/>
-          <g v-for="n in 4" :key="n" :transform="'translate(6 ' + (n * 21 - 108) + ')'">
-            <rect width="72" height="17" rx="1" fill="#112244" stroke="#5377a7"/>
-            <path d="M6 4h22v9H6zM40 4h22v9H40z" stroke="#6489b8" fill="#0a1630"/>
-            <path d="M11 8h11m23 0h11" :stroke="n === 1 ? '#ffa55e' : '#83b5f1'" stroke-width="2"/>
+        <g class="routes">
+          <g class="sequential-tracks" role="button" tabindex="0" aria-label="Send calls sequentially"
+            @click="emit('launch', 'sequential')" @keydown.enter.prevent="emit('launch', 'sequential')" @keydown.space.prevent="emit('launch', 'sequential')">
+            <path d="M21 0H530L477 136H-35Z" fill="transparent"/>
+            <g v-for="({ call }, index) in calls" :key="call" :transform="rail(index)" class="track"
+              :class="{ skipped: denied && index > 1, rejected: denied && index === 1, moving: pulses.some(p => p.mode === 'sequential' && p.step === index) }">
+              <path class="feeder" d="M-26 0H0M493 0h88" stroke="currentColor" stroke-width="2"/>
+              <path d="M0-11H499V11H0Z" fill="#0b1022" stroke="#526a94"/>
+              <path d="M142-4H494M142 4H494" stroke="#ff7326" stroke-width="6" opacity=".21"/>
+              <path d="M142-4H494M142 4H494" stroke="currentColor" stroke-width="2" stroke-dasharray="24 3"/>
+              <path d="M143 0h350" stroke="#734631"/>
+              <use href="#direction" x="222"/><use href="#direction" x="321"/><use href="#direction" x="422"/>
+              <use href="#port" transform="translate(496 4) scale(.78)"/>
+              <use href="#gate" class="latch" transform="translate(145 4) scale(.82)"/>
+              <path d="M0-12H130V12H0Z" fill="#1f1d2a" stroke="currentColor"/>
+              <path d="M27-11v22" stroke="currentColor" opacity=".35"/>
+              <text x="5" y="5">q{{ index + 1 }}</text>
+              <text x="35" y="5">{{ call }}</text>
+              <path v-if="denied && index > 1" d="m138-8 15 16m-15 0 15-16" stroke="#ff9d8b" stroke-width="4"/>
+            </g>
+          </g>
+          <g class="express" transform="translate(-44 155)" role="button" tabindex="0" aria-label="Send calls in one pipeline"
+            @click="emit('launch', 'pipelined')" @keydown.enter.prevent="emit('launch', 'pipelined')" @keydown.space.prevent="emit('launch', 'pipelined')">
+            <path d="M-10-18H566V18H-10Z" fill="transparent"/>
+            <path class="feeder" d="M-40-4H577M-40 4H577" stroke="currentColor" stroke-width="3"/>
+            <path d="M0-12H552V12H0Z" fill="#0b2562" stroke="#4e96ff" stroke-width="2"/>
+            <path d="M128 0H552" stroke="#216aff" stroke-width="18"/>
+            <path d="M128-5H552M128 5H552" stroke="currentColor" stroke-width="3"/>
+            <path d="M128 0H552" stroke="#98f8ff" stroke-width="1"/>
+            <use v-for="n in 4" :key="n" href="#direction" :x="n * 95 + 105"/>
+            <path d="M0-13H130V13H0Z" fill="#082140" stroke="currentColor"/>
+            <text x="65" y="5" text-anchor="middle">{{ depth }} at once</text>
+            <use href="#port" transform="translate(141 4) scale(.8)"/>
+          </g>
+          <g v-for="pulse in pulses" :key="pulse.id" :transform="pulse.mode === 'sequential' ? rail(pulse.step) : 'translate(-44 155)'"
+            class="pulse" :class="{ batch: pulse.mode === 'pipelined' }">
+            <g :transform="packet(pulse)">
+              <use v-for="(record, i) in pulse.frames" :key="record.kind" href="#packet"
+                :class="{ rejected: denied && pulse.returning && (pulse.step > 0 || i > 0) }" :x="(1 - pulse.frames.length + 2 * i) * 12"/>
+            </g>
           </g>
         </g>
-        <g transform="translate(726 74)">
-          <use href="#drive" y="42"/><use href="#drive" y="21"/><use href="#drive"/>
-          <ellipse rx="35" ry="10" fill="#152542" stroke="#486c9d"/>
-          <ellipse rx="26" ry="7" stroke="#7292b8" stroke-dasharray="4 3"/>
-          <ellipse rx="14" ry="4" fill="#365c8c" stroke="#7292b8"/>
-          <path d="M-9 0H9" stroke="#81dfff" stroke-width="2"/>
-        </g>
-        <g stroke-width="3">
-          <path d="M624 38h26l5-9M600 82h29l16-29h109M576 126h48l18-32h33" stroke="#ff8a3d"/>
-          <path d="M627 142h26l12-21h16m-60 15h25l12-21h19M550 173h49" stroke="#38e8ff"/>
-        </g>
-        <use href="#socket" x="569" y="168"/>
-        <g v-for="pulse in pulses" :key="pulse.id" :transform="pulse.mode === 'sequential' ? rail(pulse.step) : 'translate(67 173)'"
-          :class="['pulse', pulse.mode === 'sequential' ? 'track' : 'express']">
-          <g :transform="packet(pulse)">
-            <use v-for="(record, i) in pulse.frames" :key="record.kind" href="#packet" :x="(1 - pulse.frames.length + 2 * i) * 12"/>
+        <g class="server" transform="translate(777 -5)">
+          <path d="M-16 146H173L199 102H10Z" fill="url(#lid)" stroke="#7da5d9"/>
+          <path d="M-16 146v18H173v-18Zm189 0v18l26-44v-18Z" fill="url(#steel)" stroke="#5e86bc"/>
+          <path d="M0 0 14-22H184L170 0Z" fill="url(#lid)" stroke="#95bdea"/>
+          <path d="M170 0 184-22V114L170 137Z" fill="#0d1a37" stroke="#5779ae"/>
+          <path d="M25-6h130l6-10H31Z" fill="#071933" stroke="#5380b3"/>
+          <rect width="170" height="137" rx="3" fill="url(#body)" stroke="#8eb4e5" stroke-width="1.5"/>
+          <text x="85" y="20" text-anchor="middle">Promise table</text>
+          <g class="promise-table" :class="{ pending, resolving: burst?.returning }">
+            <g v-for="({ call, answer }, i) in calls" :key="call" class="slot" :class="{ rejected: !pending && denied && i > 0 }"
+              :transform="'translate(8 ' + (27 + (i + .5) * 106 / depth) + ')'">
+              <rect y="-11" width="154" height="22" rx="2" fill="#061326" stroke="currentColor" stroke-opacity=".55"/>
+              <circle cx="9" r="3" fill="currentColor"/>
+              <text x="19" y="5">q{{ i + 1 }}</text>
+              <text v-if="pending" x="45" y="5">… pending</text>
+              <text v-else-if="denied && i > 0" x="45" y="5">{{ i === 1 ? "× denied" : "× cancelled" }}</text>
+              <text v-else x="45" y="5">→ {{ answer }}</text>
+            </g>
           </g>
+          <text class="extra" x="78" y="160" text-anchor="middle">0 ms extra</text>
         </g>
       </g>
     </svg>
-    <button v-for="part in parts" :key="part.name" type="button" class="hotspot"
-      :style="{ left: part.x / 1060 * 100 + '%', top: part.y / 430 * 100 + '%' }"
-      :aria-label="part.name + '. ' + part.detail"
-      @mouseenter="hovered = part" @mouseleave="clearHover(part)"
-      @focus="focused = part" @blur="clearFocus(part)"
-      @click="focused = part">
-      <span aria-hidden="true">+</span>
-    </button>
-    <div v-if="selected" class="callout" role="tooltip"
-      :style="{ '--x': selected.x / 1060 * 100 + '%', '--y': selected.y / 430 * 100 + '%' }">
-      <strong>{{ selected.name }}</strong>{{ selected.detail }}
-    </div>
   </div>
 </template>
 
 <style>
-.bench-labels, .bench { max-width: 1020px; margin: auto; }
-.bench-labels {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  gap: 20px;
-  align-items: center;
-  margin: 26px auto 4px;
-  color: var(--soft);
-  text-transform: uppercase;
-  letter-spacing: .08em;
-  font: 600 12px/1.5 var(--mono);
+.bench { background: radial-gradient(ellipse 70% 62% at 50% 55%, #142d55, transparent), #070e1e; }
+.bench svg { display: block; width: 100%; max-width: 1060px; margin: auto; }
+.bench text { fill: currentColor; font: 600 15px var(--mono); }
+.bench .vat-labels text { letter-spacing: .09em; font-size: 13px; color: #adc6e9; }
+.routes { transform: translate(243px, 4px); }
+.sequential-tracks, .pulse { color: var(--amber); }
+.express, .pulse.batch, .slot, .extra { color: var(--signal); }
+.bench .rejected { color: #ff8e85; }
+.bench [role=button] { cursor: pointer; }
+.bench [role=button]:is(:hover, :focus-visible) { filter: brightness(1.35) drop-shadow(0 0 6px currentColor); }
+.track.skipped { opacity: .45; }
+.track.moving .latch { translate: 0 -6px; }
+.track.moving, .promise-table.resolving .slot { filter: drop-shadow(0 0 4px currentColor); }
+.promise-table.pending { opacity: .73; }
+@media (prefers-reduced-motion: no-preference) {
+  .promise-table.resolving .slot rect { animation: resolve-slot .36s ease-out; }
 }
-.bench-labels span { display: flex; align-items: center; gap: 14px; }
-.bench-labels span:nth-child(2) { color: var(--muted); }
-.bench-labels span:first-child::after, .bench-labels span:last-child::before {
-  content: "";
-  flex: 1;
-  border-bottom: 1px dashed #365073;
-}
-.bench { position: relative; }
-.bench svg { display: block; width: 100%; }
-.track { color: var(--amber); }
-.track.skipped { opacity: .35; }
-.track.moving .latch { transform: translateY(-9px); }
-.express { color: var(--signal); }
-.engraved { fill: currentColor; font: 600 14px var(--mono); }
-.pulse { filter: drop-shadow(0 0 3px currentColor) drop-shadow(0 0 9px currentColor); }
-.hotspot {
-  display: grid;
-  place-items: center;
-  position: absolute;
-  transform: translate(-50%, -50%);
-  width: clamp(28px, 4vw, 46px);
-  height: clamp(28px, 4vw, 46px);
-  border-radius: 50%;
-  cursor: help;
-}
-.hotspot span {
-  border: 1px solid var(--link);
-  background: #0f2750;
-  color: #fff;
-  font: 600 16px/1 var(--mono);
-  border-radius: 50%;
-  width: 21px;
-  height: 21px;
-  display: grid;
-  place-items: center;
-  box-shadow: 0 0 0 4px #499cff33, 0 0 14px #1279ff99;
-}
-.hotspot:is(:hover, :focus-visible) span { background: var(--signal); color: #060a14; }
-.callout {
-  position: absolute;
-  bottom: calc(100% - var(--y) + 18px);
-  left: clamp(130px, var(--x), 100% - 130px);
-  transform: translateX(-50%);
-  width: 260px;
-  pointer-events: none;
-  border: 1px solid #4476ab;
-  padding: 12px 14px;
-  background: #0a172c;
-  box-shadow: 0 10px 30px #0008;
-  color: var(--text);
-  font-size: 13px;
-  line-height: 1.5;
-  border-radius: 9px;
-}
-.callout strong { display: block; margin-bottom: 3px; color: var(--signal); }
+@keyframes resolve-slot { from { fill: currentColor; fill-opacity: .25; } }
+.bench .slot text, .bench .extra { font-size: 14px; }
+.pulse { pointer-events: none; filter: drop-shadow(0 0 3px currentColor) drop-shadow(0 0 9px currentColor); }
 @media (max-width: 740px) {
-  .bench-labels { font-size: 10px; gap: 10px; margin-block: 18px 10px; }
-  .bench-labels span { gap: 6px; }
-  .bench { margin: 0 calc(6px - var(--pad)) 8px; }
-  .engraved { display: none; }
-  .pulse { filter: drop-shadow(0 0 5px currentColor); }
-  .hotspot span { width: 16px; height: 16px; font-size: 12px; }
+  .bench svg { aspect-ratio: 1060 / 770; }
+  .vat-labels { transform: translateY(-217px); }
+  .bench .vat-labels text { font-size: 29px; letter-spacing: .01em; }
+  .vat-labels path { display: none; }
+  .chassis { transform: translateY(-185px) scaleY(2.94); }
+  .client { transform: translate(-39px, -162px) scale(1.78); }
+  .client > use, .feeder { display: none; }
+  .server { transform: translate(590px, -188px) scale(1.77); }
+  .routes { transform: translate(142px, 100px) scale(1.57, 1.5); }
+  .bench .extra, .bench .slot text { font-size: 15px; }
+  .bench .routes text { font-size: 18px; letter-spacing: -.045em; }
 }
 </style>
