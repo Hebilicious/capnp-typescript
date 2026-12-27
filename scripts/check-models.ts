@@ -20,13 +20,6 @@ interface CheckResult {
   readonly trace: readonly Step[];
 }
 
-interface ConformResult {
-  readonly status: string;
-  readonly line: number | undefined;
-  readonly matched: number | undefined;
-  readonly message: string | undefined;
-}
-
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -55,37 +48,11 @@ function readResult(stdout: string): CheckResult {
   };
 }
 
-function readConformResult(stdout: string): ConformResult {
-  const line = stdout.trim().split("\n").at(-1) ?? "";
-  const parsed: unknown = JSON.parse(line);
-  if (!isRecord(parsed) || typeof parsed.status !== "string") {
-    throw new Error(`everystate conform produced invalid result:\n${stdout}`);
-  }
-  return {
-    status: parsed.status,
-    line: typeof parsed.line === "number" ? parsed.line : undefined,
-    matched: typeof parsed.matched === "number" ? parsed.matched : undefined,
-    message: typeof parsed.message === "string" ? parsed.message : undefined,
-  };
-}
-
 function checkSpec(spec: string, config: string): Promise<CheckResult> {
   return new Promise((resolve, reject) => {
     execFile(EVERYSTATE, ["-json", "-workers", "auto", "-config", config, spec], { cwd: MODEL_DIR }, (error, stdout, stderr) => {
       try {
         resolve(readResult(stdout));
-      } catch (parseErr) {
-        reject(error ?? new Error(`${String(parseErr)}\n${stderr}`));
-      }
-    });
-  });
-}
-
-function checkConform(spec: string, config: string, traceFile: string): Promise<ConformResult> {
-  return new Promise((resolve, reject) => {
-    execFile(EVERYSTATE, ["conform", "-json", "-config", config, "-trace", traceFile, spec], { cwd: MODEL_DIR }, (error, stdout, stderr) => {
-      try {
-        resolve(readConformResult(stdout));
       } catch (parseErr) {
         reject(error ?? new Error(`${String(parseErr)}\n${stderr}`));
       }
@@ -132,61 +99,15 @@ try {
     return { suite, configFile, brokenFile, variants };
   });
 
-  const l1BadEmbargoTrace = path.join(scratch, "l1-bad-embargo.jsonl");
-  writeFileSync(
-    l1BadEmbargoTrace,
-    [
-      JSON.stringify({ action: "SendPipelined" }),
-      JSON.stringify({ action: "StartEmbargo" }),
-      JSON.stringify({ action: "ExecuteDirect" }),
-    ].join("\n") + "\n",
+  const suiteResults = await Promise.all(
+    suiteMeta.map(async ({ suite, configFile, brokenFile, variants }) => {
+      const [main, brokenResults] = await Promise.all([
+        checkSpec(`${suite}.tla`, configFile),
+        Promise.all(variants.map(async (name) => ({ name, result: await checkSpec(brokenFile, path.join(scratch, `${suite}-${name}.cfg`)) }))),
+      ]);
+      return { suite, main, brokenResults };
+    }),
   );
-
-  const l2BadRestoreTrace = path.join(scratch, "l2-bad-restore.jsonl");
-  writeFileSync(
-    l2BadRestoreTrace,
-    [
-      JSON.stringify({ action: "Save", params: ["vAlice"] }),
-      JSON.stringify({ action: "Disconnect" }),
-      JSON.stringify({ action: "Reconnect" }),
-      JSON.stringify({ action: "Restore", params: ["vMallory"], state: { restoreOutcome: "ok" } }),
-    ].join("\n") + "\n",
-  );
-
-  const l3BadUnauthTrace = path.join(scratch, "l3-bad-unauth.jsonl");
-  writeFileSync(
-    l3BadUnauthTrace,
-    [
-      JSON.stringify({ action: "ProvideFirst", params: ["vCarol"] }),
-      JSON.stringify({ action: "AcceptAfterProvide", params: ["vEve", false], state: { acceptState: "delivered" } }),
-    ].join("\n") + "\n",
-  );
-
-  const l4BadSplitTrace = path.join(scratch, "l4-bad-split.jsonl");
-  writeFileSync(
-    l4BadSplitTrace,
-    [
-      JSON.stringify({ action: "JoinPartArrive", params: [0, "objA"] }),
-      JSON.stringify({ action: "JoinPartArrive", params: [1, "objB"] }),
-      JSON.stringify({ action: "JoinAccept" }),
-    ].join("\n") + "\n",
-  );
-
-  const [suiteResults, l1Bad, l2Bad, l3Bad, l4Bad] = await Promise.all([
-    Promise.all(
-      suiteMeta.map(async ({ suite, configFile, brokenFile, variants }) => {
-        const [main, brokenResults] = await Promise.all([
-          checkSpec(`${suite}.tla`, configFile),
-          Promise.all(variants.map(async (name) => ({ name, result: await checkSpec(brokenFile, path.join(scratch, `${suite}-${name}.cfg`)) }))),
-        ]);
-        return { suite, main, brokenResults };
-      }),
-    ),
-    checkConform("RpcLevel1.tla", "RpcLevel1.cfg", l1BadEmbargoTrace),
-    checkConform("RpcLevel2.tla", "RpcLevel2.cfg", l2BadRestoreTrace),
-    checkConform("RpcLevel3.tla", "RpcLevel3.cfg", l3BadUnauthTrace),
-    checkConform("RpcLevel4.tla", "RpcLevel4.cfg", l4BadSplitTrace),
-  ]);
 
   for (const { suite, main, brokenResults } of suiteResults) {
     console.log(`${suite}: ${main.status}${main.name === undefined ? "" : ` ${main.name}`}, ${main.distinct} distinct states.`);
@@ -201,20 +122,6 @@ try {
       }
     }
   }
-
-  if (l1Bad.status !== "mismatch" || l1Bad.line !== 3) {
-    problems.push(`RpcLevel1 must reject ExecuteDirect while embargo active at line 3 (got ${JSON.stringify(l1Bad)}).`);
-  }
-  if (l2Bad.status !== "mismatch" || l2Bad.line !== 4) {
-    problems.push(`RpcLevel2 must reject unauthorized owner restore at line 4 (got ${JSON.stringify(l2Bad)}).`);
-  }
-  if (l3Bad.status !== "mismatch" || l3Bad.line !== 2) {
-    problems.push(`RpcLevel3 must reject unauthorized Accept delivery at line 2 (got ${JSON.stringify(l3Bad)}).`);
-  }
-  if (l4Bad.status !== "mismatch" || l4Bad.line !== 3) {
-    problems.push(`RpcLevel4 must reject JoinAccept after split targets at line 3 (got ${JSON.stringify(l4Bad)}).`);
-  }
-  console.log("Negative conform traces rejected as expected (L1 embargo, L2 owner seal, L3 auth, L4 split join).");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

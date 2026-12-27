@@ -43,7 +43,6 @@ AnswerHeldForCap(q, c) ==
     IF aExportCap[q] /= c THEN 0
     ELSE IF aState[q] = "done" THEN
         IF qState[q] = "returned" THEN 1 ELSE 2
-    ELSE IF aState[q] = "finalized" /\ aFinish[q] = "keep" /\ qState[q] = "pending" THEN 1
     ELSE 0
 
 SumAnswerHeld(c) ==
@@ -71,9 +70,6 @@ ServerReturn(q, c) ==
     /\ IF aFinish[q] = "release" THEN
            /\ aState' = [aState EXCEPT ![q] = "finalized"]
            /\ UNCHANGED expRef
-       ELSE IF aFinish[q] = "keep" THEN
-           /\ aState' = [aState EXCEPT ![q] = "finalized"]
-           /\ expRef' = [expRef EXCEPT ![c] = @ + 1]
        ELSE
            /\ aState' = [aState EXCEPT ![q] = "done"]
            /\ expRef' = [expRef EXCEPT ![c] = @ + 2]
