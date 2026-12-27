@@ -39,7 +39,6 @@ Init ==
     /\ doubleRelease = FALSE
     /\ closed = FALSE
 
-\* Helper: number of export refs held for capability c by live unfinalized answers or in-flight returns.
 AnswerHeldForCap(q, c) ==
     IF aExportCap[q] /= c THEN 0
     ELSE IF aState[q] = "done" THEN
@@ -101,7 +100,6 @@ ClientReceiveReturn(q) ==
                /\ impRemote' = [impRemote EXCEPT ![c] = @ + 1]
                /\ UNCHANGED <<aState, aFinish, expRef>>
        ELSE IF qState[q] = "canceled" THEN
-           \* Late Return.results after Finish(releaseResultCaps=TRUE): discard without double-release.
            /\ UNCHANGED <<qState, aState, aFinish, expRef, impLocal, impRemote>>
        ELSE
            FALSE
