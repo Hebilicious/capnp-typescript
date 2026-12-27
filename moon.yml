@@ -44,12 +44,13 @@ tasks:
       - "package.json"
 
   test:
-    description: "Run unit, Node transport, WebSocket, and C++ capnp framing interop tests."
+    description: "Run unit, Node transport, WebSocket, and C++ capnp framing/RPC interop tests."
     command: "node"
     args: ["--test", "test/*.test.ts"]
     inputs:
       - "src/**/*.ts"
       - "test/**/*.ts"
+      - "test/cpp-interop/**/*"
       - "testdata/**/*"
       - "package.json"
 
