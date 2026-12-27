@@ -1,5 +1,5 @@
 <script setup lang="ts" vapor>
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onUnmounted, shallowRef, watch } from "vue";
 import { steps, type Pulse } from "../pipeline.ts";
 
 defineProps<{ pulses: readonly Pulse[]; denied: boolean }>();
@@ -13,8 +13,8 @@ const parts = [
   { name: "Promise resolution slot", x: 738, y: 310, detail: "albumCall.pipeline(0) targets the future album. The server resolves that slot before dispatching readPhoto." },
 ] as const;
 type Part = typeof parts[number];
-const hovered = ref<Part>();
-const focused = ref<Part>();
+const hovered = shallowRef<Part>();
+const focused = shallowRef<Part>();
 const selected = computed(() => hovered.value ?? focused.value);
 
 function onKeydown(event: KeyboardEvent): void {
