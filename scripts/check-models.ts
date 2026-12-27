@@ -1,13 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const MODEL_DIR = path.join(ROOT, "model");
 const EVERYSTATE = path.join(ROOT, "node_modules", ".bin", "everystate");
 
-const SUITES = ["RpcLevel1", "RpcLevel3", "RpcLevel4"] as const;
+const SUITES = ["RpcLevel1", "RpcLevel2", "RpcLevel3", "RpcLevel4"] as const;
 
 interface Step {
   readonly action: string;
@@ -107,7 +106,9 @@ function formatTrace(trace: readonly Step[]): string {
 }
 
 const problems: string[] = [];
-const scratch = mkdtempSync(path.join(tmpdir(), "capnp-ts-models-"));
+const tmpRoot = path.join(ROOT, ".tmp");
+mkdirSync(tmpRoot, { recursive: true });
+const scratch = mkdtempSync(path.join(tmpRoot, "models-"));
 
 try {
   const suiteMeta = SUITES.map((suite) => {
@@ -141,6 +142,17 @@ try {
     ].join("\n") + "\n",
   );
 
+  const l2BadRestoreTrace = path.join(scratch, "l2-bad-restore.jsonl");
+  writeFileSync(
+    l2BadRestoreTrace,
+    [
+      JSON.stringify({ action: "Save", params: ["vAlice"] }),
+      JSON.stringify({ action: "Disconnect" }),
+      JSON.stringify({ action: "Reconnect" }),
+      JSON.stringify({ action: "Restore", params: ["vMallory"], state: { restoreOutcome: "ok" } }),
+    ].join("\n") + "\n",
+  );
+
   const l3BadUnauthTrace = path.join(scratch, "l3-bad-unauth.jsonl");
   writeFileSync(
     l3BadUnauthTrace,
@@ -160,7 +172,7 @@ try {
     ].join("\n") + "\n",
   );
 
-  const [suiteResults, l1Bad, l3Bad, l4Bad] = await Promise.all([
+  const [suiteResults, l1Bad, l2Bad, l3Bad, l4Bad] = await Promise.all([
     Promise.all(
       suiteMeta.map(async ({ suite, configFile, brokenFile, variants }) => {
         const [main, brokenResults] = await Promise.all([
@@ -171,6 +183,7 @@ try {
       }),
     ),
     checkConform("RpcLevel1.tla", "RpcLevel1.cfg", l1BadEmbargoTrace),
+    checkConform("RpcLevel2.tla", "RpcLevel2.cfg", l2BadRestoreTrace),
     checkConform("RpcLevel3.tla", "RpcLevel3.cfg", l3BadUnauthTrace),
     checkConform("RpcLevel4.tla", "RpcLevel4.cfg", l4BadSplitTrace),
   ]);
@@ -192,13 +205,16 @@ try {
   if (l1Bad.status !== "mismatch" || l1Bad.line !== 3) {
     problems.push(`RpcLevel1 must reject ExecuteDirect while embargo active at line 3 (got ${JSON.stringify(l1Bad)}).`);
   }
+  if (l2Bad.status !== "mismatch" || l2Bad.line !== 4) {
+    problems.push(`RpcLevel2 must reject unauthorized owner restore at line 4 (got ${JSON.stringify(l2Bad)}).`);
+  }
   if (l3Bad.status !== "mismatch" || l3Bad.line !== 2) {
     problems.push(`RpcLevel3 must reject unauthorized Accept delivery at line 2 (got ${JSON.stringify(l3Bad)}).`);
   }
   if (l4Bad.status !== "mismatch" || l4Bad.line !== 3) {
     problems.push(`RpcLevel4 must reject JoinAccept after split targets at line 3 (got ${JSON.stringify(l4Bad)}).`);
   }
-  console.log("Negative conform traces rejected as expected (L1 embargo, L3 auth, L4 split join).");
+  console.log("Negative conform traces rejected as expected (L1 embargo, L2 owner seal, L3 auth, L4 split join).");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

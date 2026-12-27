@@ -1,4 +1,6 @@
 ---- MODULE RpcLevel3 ----
+EXTENDS Naturals
+
 CONSTANTS Vats
 
 VARIABLES
@@ -10,14 +12,11 @@ VARIABLES
     disembargoed,
     provideQKeyLive,
     vineLive,
-    duplicateAccepted,
-    unauthAccepted,
-    prematureVineRelease
+    acceptDeliveries
 
 vars == <<
     provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo,
-    disembargoed, provideQKeyLive, vineLive,
-    duplicateAccepted, unauthAccepted, prematureVineRelease
+    disembargoed, provideQKeyLive, vineLive, acceptDeliveries
 >>
 
 Init ==
@@ -29,9 +28,7 @@ Init ==
     /\ disembargoed = FALSE
     /\ provideQKeyLive = FALSE
     /\ vineLive = FALSE
-    /\ duplicateAccepted = FALSE
-    /\ unauthAccepted = FALSE
-    /\ prematureVineRelease = FALSE
+    /\ acceptDeliveries = 0
 
 ProvideFirst(recipient) ==
     /\ provisionState = "none"
@@ -40,7 +37,7 @@ ProvideFirst(recipient) ==
     /\ expectedRecipient' = recipient
     /\ provideQKeyLive' = TRUE
     /\ vineLive' = TRUE
-    /\ UNCHANGED <<acceptState, acceptVat, acceptEmbargo, disembargoed, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ UNCHANGED <<acceptState, acceptVat, acceptEmbargo, disembargoed, acceptDeliveries>>
 
 AcceptFirst(vat, embargo) ==
     /\ provisionState = "none"
@@ -48,7 +45,7 @@ AcceptFirst(vat, embargo) ==
     /\ acceptState' = "pending"
     /\ acceptVat' = vat
     /\ acceptEmbargo' = embargo
-    /\ UNCHANGED <<provisionState, expectedRecipient, disembargoed, provideQKeyLive, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ UNCHANGED <<provisionState, expectedRecipient, disembargoed, provideQKeyLive, vineLive, acceptDeliveries>>
 
 ProvideAfterAccept(recipient) ==
     /\ provisionState = "none"
@@ -60,15 +57,16 @@ ProvideAfterAccept(recipient) ==
                /\ provisionState' = "delivered"
                /\ acceptState' = "delivered"
                /\ provideQKeyLive' = FALSE
+               /\ acceptDeliveries' = acceptDeliveries + 1
            ELSE
                /\ provisionState' = "waitingEmbargo"
                /\ provideQKeyLive' = TRUE
-               /\ UNCHANGED acceptState
+               /\ UNCHANGED <<acceptState, acceptDeliveries>>
        ELSE
            /\ provisionState' = "provided"
            /\ provideQKeyLive' = TRUE
-           /\ UNCHANGED acceptState
-    /\ UNCHANGED <<acceptVat, acceptEmbargo, disembargoed, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+           /\ UNCHANGED <<acceptState, acceptDeliveries>>
+    /\ UNCHANGED <<acceptVat, acceptEmbargo, disembargoed>>
 
 AcceptAfterProvide(vat, embargo) ==
     /\ provisionState = "provided"
@@ -77,20 +75,21 @@ AcceptAfterProvide(vat, embargo) ==
            /\ acceptState' = "rejected"
            /\ acceptVat' = vat
            /\ acceptEmbargo' = embargo
-           /\ UNCHANGED <<provisionState, provideQKeyLive>>
+           /\ UNCHANGED <<provisionState, provideQKeyLive, acceptDeliveries>>
        ELSE IF ~embargo \/ disembargoed THEN
            /\ provisionState' = "delivered"
            /\ acceptState' = "delivered"
            /\ acceptVat' = vat
            /\ acceptEmbargo' = embargo
            /\ provideQKeyLive' = FALSE
+           /\ acceptDeliveries' = acceptDeliveries + 1
        ELSE
            /\ provisionState' = "waitingEmbargo"
            /\ acceptState' = "pending"
            /\ acceptVat' = vat
            /\ acceptEmbargo' = TRUE
-           /\ UNCHANGED provideQKeyLive
-    /\ UNCHANGED <<expectedRecipient, disembargoed, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+           /\ UNCHANGED <<provideQKeyLive, acceptDeliveries>>
+    /\ UNCHANGED <<expectedRecipient, disembargoed, vineLive>>
 
 DuplicateAccept(vat) ==
     /\ acceptState \in {"pending", "delivered"}
@@ -104,16 +103,17 @@ DisembargoProvide ==
            /\ provisionState' = "delivered"
            /\ acceptState' = "delivered"
            /\ provideQKeyLive' = FALSE
+           /\ acceptDeliveries' = acceptDeliveries + 1
        ELSE
-           /\ UNCHANGED <<provisionState, acceptState, provideQKeyLive>>
-    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+           /\ UNCHANGED <<provisionState, acceptState, provideQKeyLive, acceptDeliveries>>
+    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, vineLive>>
 
 ReleaseVine ==
     /\ vineLive
     /\ acceptState = "delivered"
     /\ (~acceptEmbargo \/ disembargoed)
     /\ vineLive' = FALSE
-    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, acceptDeliveries>>
 
 CancelProvide ==
     /\ provisionState \in {"provided", "waitingEmbargo"}
@@ -121,7 +121,7 @@ CancelProvide ==
     /\ provideQKeyLive' = FALSE
     /\ vineLive' = FALSE
     /\ acceptState' = IF acceptState = "pending" THEN "rejected" ELSE acceptState
-    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, disembargoed, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, disembargoed, acceptDeliveries>>
 
 Next ==
     \/ \E r \in Vats : ProvideFirst(r)
@@ -136,14 +136,15 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 RecipientAuthenticated ==
-    ~unauthAccepted /\ (acceptState = "delivered" => acceptVat = expectedRecipient)
+    acceptState = "delivered" => acceptVat = expectedRecipient
 
-NoDuplicateAccept == ~duplicateAccepted
+NoDuplicateAccept == acceptDeliveries <= 1
 
 EmbargoBeforeDelivery ==
     (acceptState = "delivered" /\ acceptEmbargo) => disembargoed
 
-EmbargoBeforeVineRelease == ~prematureVineRelease
+EmbargoBeforeVineRelease ==
+    (~vineLive /\ acceptEmbargo /\ provisionState \in {"provided", "waitingEmbargo"}) => disembargoed
 
 ProvideKeyCleanedUp ==
     provisionState \in {"delivered", "canceled"} => ~provideQKeyLive
