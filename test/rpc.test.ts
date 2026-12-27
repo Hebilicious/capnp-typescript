@@ -713,3 +713,83 @@ test("RpcConnection rejects pending call cleanly on Return depth limit error and
     p2.close();
   }
 });
+
+test("RpcConnection retains imported capabilities returned via exportCap even when handler releases its param handle", async () => {
+  const IFACE_ECHO = 0x77770001n;
+  const IFACE_FN = 0x77770002n;
+  const seenOrder: number[] = [];
+  let fnReleased = false;
+  let resolveFnReleased: (() => void) | undefined;
+  const fnReleasedPromise = new Promise<void>((resolve) => {
+    resolveFnReleased = resolve;
+  });
+
+  const localFn: RpcCapability = {
+    call: (_iface, _method, params) => {
+      const n = readRootStruct(params).getUint32(0);
+      seenOrder.push(n);
+      return {
+        build: (root) => {
+          initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, n * 10);
+        },
+      };
+    },
+    onRelease: () => {
+      fnReleased = true;
+      resolveFnReleased?.();
+    },
+  };
+
+  const echoServerCap: RpcCapability = {
+    call: (_iface, _method, params, ctx) => {
+      const idx = readRootStruct(params).getPointer(0).getCapabilityIndex();
+      const imported = idx === undefined ? null : ctx.getCap(idx);
+      assert.ok(imported !== null);
+      return {
+        build: (root, exportCap) => {
+          const out = initStructAtPtr(root, new ObjectSize(0, 1));
+          writeInterfaceField(out, 0, exportCap(imported));
+          imported.release();
+        },
+      };
+    },
+  };
+
+  const [clientTransport, serverTransport] = memoryCapnpTransportPair();
+  const server = new RpcConnection(serverTransport, { bootstrap: echoServerCap });
+  const client = new RpcConnection(clientTransport);
+  try {
+    const boot = client.bootstrap();
+    const echoCall = boot.call(IFACE_ECHO, 0, (root, addCap) => {
+      const p = initStructAtPtr(root, new ObjectSize(0, 1));
+      writeInterfaceField(p, 0, addCap(localFn));
+    });
+    const echoedPipe = echoCall.pipeline(0);
+    const pipe1 = echoedPipe.call(IFACE_FN, 0, (root) => {
+      initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, 1);
+    });
+    const pipe2 = echoedPipe.call(IFACE_FN, 0, (root) => {
+      initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, 2);
+    });
+    const echoRes = await echoCall.promise;
+    const direct3 = echoedPipe.call(IFACE_FN, 0, (root) => {
+      initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, 3);
+    });
+    const [r1, r2, r3] = await Promise.all([pipe1.promise, pipe2.promise, direct3.promise]);
+    assert.equal(readRootStruct(r1.content).getUint32(0), 10);
+    assert.equal(readRootStruct(r2.content).getUint32(0), 20);
+    assert.equal(readRootStruct(r3.content).getUint32(0), 30);
+    assert.deepEqual(seenOrder, [1, 2, 3]);
+    r1.release();
+    r2.release();
+    r3.release();
+    echoedPipe.release();
+    echoRes.release();
+    boot.release();
+    await fnReleasedPromise;
+    assert.equal(fnReleased, true);
+  } finally {
+    client.close();
+    server.close();
+  }
+});

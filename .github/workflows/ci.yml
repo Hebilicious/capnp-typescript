@@ -22,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Cap'n Proto CLI for wire interop tests
+      - name: Install Cap'n Proto CLI and C++ RPC libraries for interop tests
         run: |
           sudo apt-get update
           if ! apt-cache show capnproto > /dev/null 2>&1; then
@@ -30,7 +30,7 @@ jobs:
             printf 'deb http://archive.ubuntu.com/ubuntu %s main universe\n' "$codename" | sudo tee /etc/apt/sources.list.d/ubuntu-universe-fallback.list > /dev/null
             sudo apt-get update
           fi
-          sudo apt-get install -y --no-install-recommends capnproto libcapnp-dev
+          sudo apt-get install -y --no-install-recommends capnproto libcapnp-dev g++ pkg-config
 
       - name: Read moon version from .prototools
         id: moon-version

@@ -727,6 +727,7 @@ interface AnswerEntry {
   readonly id: number;
   readonly abortController: AbortController;
   readonly exportedResultIds: number[];
+  readonly retainedResultRefs: RpcClientRef[];
   done: boolean;
   finishReceived: boolean;
   finishReleaseResultCaps: boolean;
@@ -1120,6 +1121,7 @@ export class RpcConnection {
 
     for (const a of this.answers.values()) {
       a.abortController.abort();
+      this.releaseAnswerRetainedRefs(a);
       try {
         a.onFinishCancel?.();
       } catch {
@@ -1273,6 +1275,59 @@ export class RpcConnection {
       kind: "release",
       release: { id: importId, referenceCount },
     });
+  }
+
+  private createAnswerEntry(id: number): AnswerEntry {
+    return {
+      id,
+      abortController: new AbortController(),
+      exportedResultIds: [],
+      retainedResultRefs: [],
+      done: false,
+      finishReceived: false,
+      finishReleaseResultCaps: false,
+      queued: [],
+      resolvedListeners: [],
+      vineIdByCapIndex: new Map(),
+    };
+  }
+
+  private releaseAnswerRetainedRefs(answer: AnswerEntry): void {
+    const refs = answer.retainedResultRefs.splice(0, answer.retainedResultRefs.length);
+    for (const ref of refs) {
+      ref.release();
+    }
+  }
+
+  private retainExportedCap(cap: RpcCapability | RpcClientRef, answer: AnswerEntry): RpcCapability | RpcClientRef {
+    if (!("release" in cap)) return cap;
+    const meta = clientRefMetaMap.get(cap);
+    if (meta === undefined) return cap;
+    if (meta.kind === "local") return meta.cap;
+    if (meta.kind === "import" && meta.connection === this) {
+      const entry = this.imports.get(meta.importId);
+      if (entry !== undefined) {
+        entry.localRefs += 1;
+        const cloned = this.createImportClientRef(meta.importId);
+        answer.retainedResultRefs.push(cloned);
+        return cloned;
+      }
+      return cap;
+    }
+    if (meta.kind === "promised" && meta.connection === this) {
+      const resolved = meta.getResolvedRef();
+      if (resolved !== undefined && resolved !== null) {
+        return this.retainExportedCap(resolved, answer);
+      }
+      const question = this.questions.get(meta.questionId);
+      if (question !== undefined) {
+        const cloned = this.createPromisedClientRef(question, meta.transform);
+        answer.retainedResultRefs.push(cloned);
+        return cloned;
+      }
+      return cap;
+    }
+    return cap;
   }
 
   private encodeCapForWire(
@@ -1465,17 +1520,7 @@ export class RpcConnection {
 
   private handleBootstrap(bootstrap: RpcBootstrap): void {
     const questionId = bootstrap.questionId;
-    const answer: AnswerEntry = {
-      id: questionId,
-      abortController: new AbortController(),
-      exportedResultIds: [],
-      done: false,
-      finishReceived: false,
-      finishReleaseResultCaps: false,
-      queued: [],
-      resolvedListeners: [],
-      vineIdByCapIndex: new Map(),
-    };
+    const answer = this.createAnswerEntry(questionId);
     this.answers.set(questionId, answer);
 
     if (!bootstrap.deprecatedObjectId.isNull() && this.onRestoreCallback !== undefined) {
@@ -1514,8 +1559,9 @@ export class RpcConnection {
     if (answer.done) return;
     answer.done = true;
 
+    const retainedCap = this.retainExportedCap(cap, answer);
     const resultCapEntries: (ExportEntry | RpcClientRef | null)[] = [];
-    const capDesc = this.encodeCapForWire(cap, [], answer, resultCapEntries);
+    const capDesc = this.encodeCapForWire(retainedCap, [], answer, resultCapEntries);
     const outMsg = new Message();
     outMsg.rootPointer().setCapabilityIndex(0);
     answer.resultRoot = outMsg.rootPointer();
@@ -1545,17 +1591,7 @@ export class RpcConnection {
     const answerId = call.questionId;
     const paramCaps = this.decodePayloadCaps(call.params);
 
-    const answer: AnswerEntry = {
-      id: answerId,
-      abortController: new AbortController(),
-      exportedResultIds: [],
-      done: false,
-      finishReceived: false,
-      finishReleaseResultCaps: false,
-      queued: [],
-      resolvedListeners: [],
-      vineIdByCapIndex: new Map(),
-    };
+    const answer = this.createAnswerEntry(answerId);
     this.answers.set(answerId, answer);
 
     if (call.target.kind === "importedCap") {
@@ -1791,7 +1827,7 @@ export class RpcConnection {
         return paramCaps[index] ?? null;
       },
       exportCap: (exported) => {
-        stagedResultCaps.push(exported);
+        stagedResultCaps.push(this.retainExportedCap(exported, answer));
         return stagedResultCaps.length - 1;
       },
     };
@@ -1836,7 +1872,7 @@ export class RpcConnection {
     const allResultCaps: (RpcCapability | RpcClientRef | null)[] = [...stagedResultCaps];
     const contentMsg = new Message();
     result.build(contentMsg.rootPointer(), (cap) => {
-      allResultCaps.push(cap);
+      allResultCaps.push(this.retainExportedCap(cap, answer));
       return allResultCaps.length - 1;
     });
 
@@ -1902,6 +1938,7 @@ export class RpcConnection {
     if (answer.done) return;
     answer.done = true;
     answer.error = error;
+    this.releaseAnswerRetainedRefs(answer);
 
     if (!this.closed) {
       if (answer.abortController.signal.aborted && error.name === "AbortError") {
@@ -1951,6 +1988,7 @@ export class RpcConnection {
       this.releaseExport(expId, releaseCount);
     }
     answer.exportedResultIds.length = 0;
+    this.releaseAnswerRetainedRefs(answer);
     this.answers.delete(answer.id);
   }
 
@@ -2324,17 +2362,7 @@ export class RpcConnection {
   }
 
   private handleProvide(provide: RpcProvide): void {
-    const answer: AnswerEntry = {
-      id: provide.questionId,
-      abortController: new AbortController(),
-      exportedResultIds: [],
-      done: false,
-      finishReceived: false,
-      finishReleaseResultCaps: false,
-      queued: [],
-      resolvedListeners: [],
-      vineIdByCapIndex: new Map(),
-    };
+    const answer = this.createAnswerEntry(provide.questionId);
     this.answers.set(provide.questionId, answer);
 
     if (this.vatHooks === undefined) {
@@ -2418,17 +2446,7 @@ export class RpcConnection {
   }
 
   private handleAccept(accept: RpcAccept): void {
-    const answer: AnswerEntry = {
-      id: accept.questionId,
-      abortController: new AbortController(),
-      exportedResultIds: [],
-      done: false,
-      finishReceived: false,
-      finishReleaseResultCaps: false,
-      queued: [],
-      resolvedListeners: [],
-      vineIdByCapIndex: new Map(),
-    };
+    const answer = this.createAnswerEntry(accept.questionId);
     this.answers.set(accept.questionId, answer);
 
     if (this.vatHooks === undefined) {
@@ -2468,17 +2486,7 @@ export class RpcConnection {
   }
 
   private handleJoin(join: RpcJoin): void {
-    const answer: AnswerEntry = {
-      id: join.questionId,
-      abortController: new AbortController(),
-      exportedResultIds: [],
-      done: false,
-      finishReceived: false,
-      finishReleaseResultCaps: false,
-      queued: [],
-      resolvedListeners: [],
-      vineIdByCapIndex: new Map(),
-    };
+    const answer = this.createAnswerEntry(join.questionId);
     this.answers.set(join.questionId, answer);
 
     if (join.target.kind === "importedCap") {
