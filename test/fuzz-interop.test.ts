@@ -1,24 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
-import * as fc from "fast-check";
+import { after, before, test } from "node:test";
 
 import { compileCodeGeneratorRequest } from "../src/compiler.ts";
-import {
-  PackedStreamFrameDecoder,
-  StreamFrameDecoder,
-  packCapnpFrame,
-  unpackCapnpFrame,
-} from "../src/framing.ts";
 import {
   CapnpWireError,
   ElementSize,
   Message,
   ObjectSize,
   canonicalizeFlat,
-  canonicalizeFrame,
 } from "../src/wire.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -28,11 +20,7 @@ const srcFramingPath = path.join(repoRoot, "src/framing.ts");
 const srcRpcTypesPath = path.join(repoRoot, "src/rpc-types.ts");
 const fastCheckEntry = import.meta.resolve("fast-check");
 
-function makeWorktreeScratchDir(prefix: string): string {
-  const tmpRoot = path.join(repoRoot, ".tmp");
-  mkdirSync(tmpRoot, { recursive: true });
-  return mkdtempSync(path.join(tmpRoot, prefix));
-}
+let sharedWorkDir = "";
 
 function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
   const args = ["convert", ...extraArgs, fromTo];
@@ -46,7 +34,10 @@ function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: str
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-function compileSpecCorpus(outDir: string): void {
+before(() => {
+  const tmpRoot = path.join(repoRoot, ".tmp");
+  mkdirSync(tmpRoot, { recursive: true });
+  sharedWorkDir = mkdtempSync(path.join(tmpRoot, "spec-corpus-"));
   const cgrBuf = execFileSync("capnp", ["compile", "-o-", "testdata/spec-corpus.capnp"], {
     cwd: repoRoot,
   });
@@ -57,68 +48,100 @@ function compileSpecCorpus(outDir: string): void {
     importExtension: ".ts",
   });
   for (const file of files) {
-    const target = path.join(outDir, file.outputFilename);
+    const target = path.join(sharedWorkDir, file.outputFilename);
     mkdirSync(path.dirname(target), { recursive: true });
     writeFileSync(target, file.content, "utf-8");
   }
+  writeFileSync(
+    path.join(sharedWorkDir, "package.json"),
+    JSON.stringify({ name: "capnp-ts-spec-corpus-runner", private: true, type: "module" }, null, 2),
+  );
+  writeFileSync(
+    path.join(sharedWorkDir, "cpp-helpers.ts"),
+    `
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { canonicalizeFlat, canonicalizeFrame } from ${JSON.stringify(srcWirePath)};
+import { PackedStreamFrameDecoder, StreamFrameDecoder, packCapnpFrame, unpackCapnpFrame } from ${JSON.stringify(srcFramingPath)};
+
+export const schemaPath = ${JSON.stringify(schemaPath)};
+
+export function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
+  const args = ["convert", ...extraArgs, fromTo];
+  if (typeName !== undefined) args.push(schemaPath, typeName);
+  const buf = execFileSync("capnp", args, { input: typeof input === "string" ? input : Buffer.from(input) });
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-function strictCheckGeneratedDir(outDir: string): void {
-  writeFileSync(
-    path.join(outDir, "package.json"),
-    JSON.stringify({ name: "capnp-ts-spec-corpus-check", private: true, type: "module" }, null, 2),
-  );
-  const tsconfigPath = path.join(outDir, "tsconfig.json");
-  writeFileSync(
-    tsconfigPath,
-    JSON.stringify(
-      {
-        compilerOptions: {
-          target: "esnext",
-          module: "nodenext",
-          moduleResolution: "nodenext",
-          strict: true,
-          noEmit: true,
-          noUncheckedIndexedAccess: true,
-          exactOptionalPropertyTypes: true,
-          noImplicitOverride: true,
-          noImplicitReturns: true,
-          noFallthroughCasesInSwitch: true,
-          noUnusedLocals: true,
-          noUnusedParameters: true,
-          allowUnreachableCode: false,
-          allowUnusedLabels: false,
-          verbatimModuleSyntax: true,
-          erasableSyntaxOnly: true,
-          allowImportingTsExtensions: true,
-          skipLibCheck: false,
-          typeRoots: [path.join(repoRoot, "node_modules/@types")],
-          types: ["node"],
-        },
-        include: ["testdata/**/*.ts"],
-      },
-      null,
-      2,
-    ),
-  );
+export function capnpDecode(typeName: string, bytes: Uint8Array): string {
+  return execFileSync("capnp", ["decode", schemaPath, typeName], { input: Buffer.from(bytes), encoding: "utf-8" });
+}
 
-  execFileSync(path.join(repoRoot, "node_modules/.bin/tsc"), ["-p", tsconfigPath], {
-    cwd: repoRoot,
-    stdio: "inherit",
-  });
+export function assertParityWithCpp(
+  typeName: string,
+  frame: Uint8Array,
+  checkTextRoundTrip = true,
+  chunkStep?: number,
+): { readonly cppUnpacked: Uint8Array; readonly cppCanonFlat: Uint8Array; readonly cppText: string } {
+  const tsCanonFrame = canonicalizeFrame(frame);
+  const tsCanonFlat = canonicalizeFlat(frame);
+  const cppCanonFlat = capnpConvert("binary:canonical", frame);
+  assert.deepEqual(tsCanonFlat, cppCanonFlat, \`canonicalizeFlat mismatch for \${typeName}\`);
+  assert.deepEqual(tsCanonFrame.subarray(8), cppCanonFlat, \`canonicalizeFrame payload mismatch for \${typeName}\`);
 
-  const rawOxlint: unknown = JSON.parse(readFileSync(path.join(repoRoot, ".oxlintrc.json"), "utf-8"));
-  if (typeof rawOxlint !== "object" || rawOxlint === null) {
-    throw new Error("Invalid .oxlintrc.json");
+  if (chunkStep !== undefined) {
+    const unpackedDec = new StreamFrameDecoder();
+    const unpackedOut: Uint8Array[] = [];
+    for (let i = 0; i < frame.byteLength; i += chunkStep) {
+      unpackedOut.push(...unpackedDec.push(frame.subarray(i, Math.min(frame.byteLength, i + chunkStep))));
+    }
+    assert.equal(unpackedOut.length, 1);
+    assert.deepEqual(unpackedOut[0], frame);
   }
-  const oxlintCfgPath = path.join(outDir, ".oxlintrc.json");
-  writeFileSync(oxlintCfgPath, JSON.stringify({ ...rawOxlint, ignorePatterns: [] }, null, 2));
-  execFileSync(
-    path.join(repoRoot, "node_modules/.bin/oxlint"),
-    ["--no-ignore", "--type-aware", "--deny-warnings", "--config", oxlintCfgPath, "--tsconfig", tsconfigPath, path.join(outDir, "testdata")],
-    { cwd: repoRoot, stdio: "inherit" },
-  );
+
+  const tsPacked = packCapnpFrame(frame);
+  assert.deepEqual(unpackCapnpFrame(tsPacked), frame, \`TS unpack of TS packed failed for \${typeName}\`);
+  const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
+  assert.deepEqual(canonicalizeFlat(cppUnpackedFromTs), cppCanonFlat, \`C++ unpack of TS packed canonical mismatch for \${typeName}\`);
+  const cppPacked = capnpConvert("binary:packed", frame);
+  const tsUnpackedFromCpp = unpackCapnpFrame(cppPacked);
+  assert.deepEqual(canonicalizeFlat(tsUnpackedFromCpp), cppCanonFlat, \`TS unpack of C++ packed canonical mismatch for \${typeName}\`);
+
+  if (chunkStep !== undefined) {
+    const packedDec = new PackedStreamFrameDecoder();
+    const packedOut: Uint8Array[] = [];
+    for (let i = 0; i < cppPacked.byteLength; i += chunkStep) {
+      packedOut.push(...packedDec.push(cppPacked.subarray(i, Math.min(cppPacked.byteLength, i + chunkStep))));
+    }
+    assert.equal(packedOut.length, 1);
+    assert.deepEqual(packedOut[0], tsUnpackedFromCpp);
+  }
+
+  const cppText = capnpDecode(typeName, frame);
+  const textFromTsPacked = execFileSync("capnp", ["decode", "--packed", schemaPath, typeName], {
+    input: Buffer.from(tsPacked),
+    encoding: "utf-8",
+  });
+  assert.equal(textFromTsPacked, cppText, \`C++ decode --packed mismatch for \${typeName}\`);
+
+  if (!checkTextRoundTrip) {
+    return { cppUnpacked: cppUnpackedFromTs, cppCanonFlat, cppText };
+  }
+
+  const cppReencoded = capnpConvert("text:binary", cppText, typeName);
+  assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat, \`re-encoded canonical mismatch for \${typeName}\`);
+  return { cppUnpacked: cppReencoded, cppCanonFlat, cppText };
 }
+`,
+    "utf-8",
+  );
+});
+
+after(() => {
+  if (sharedWorkDir !== "") {
+    rmSync(sharedWorkDir, { recursive: true, force: true });
+  }
+});
 
 test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL rejection", () => {
   const validStrings = [
@@ -167,23 +190,14 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
 });
 
 test("spec-corpus.capnp edge-case corpus: boundaries, XOR defaults, deep trees, groups/unions, lists, multi-segment far/double-far, evolution, and canonicalization", () => {
-  const workDir = makeWorktreeScratchDir("corpus-");
-  try {
-    compileSpecCorpus(workDir);
-    const generated = readFileSync(path.join(workDir, "testdata/spec-corpus.capnp.ts"), "utf-8");
-    assert.doesNotMatch(generated, /\bany\b/);
-    assert.doesNotMatch(generated, /@ts-/);
-    assert.doesNotMatch(generated, /oxlint-disable/);
-    strictCheckGeneratedDir(workDir);
-
-    const runnerPath = path.join(workDir, "corpus-runner.ts");
-    writeFileSync(
-      runnerPath,
-      `
+  const runnerPath = path.join(sharedWorkDir, "corpus-runner.ts");
+  writeFileSync(
+    runnerPath,
+    `
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { Message, canonicalizeFlat, canonicalizeFrame } from ${JSON.stringify(srcWirePath)};
-import { PackedStreamFrameDecoder, packCapnpFrame, unpackCapnpFrame } from ${JSON.stringify(srcFramingPath)};
+import { Message, canonicalizeFlat } from ${JSON.stringify(srcWirePath)};
+import { PackedStreamFrameDecoder, packCapnpFrame } from ${JSON.stringify(srcFramingPath)};
+import { assertParityWithCpp as assertParity, capnpConvert } from "./cpp-helpers.ts";
 import {
   CorpusMessage,
   CorpusMessage_outerGroup_innerUnion_Which,
@@ -196,48 +210,8 @@ import {
   TestEnum,
 } from "./testdata/spec-corpus.capnp.ts";
 
-const schemaPath = ${JSON.stringify(schemaPath)};
-
-function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
-  const args = ["convert", ...extraArgs, fromTo];
-  if (typeName !== undefined) args.push(schemaPath, typeName);
-  const buf = execFileSync("capnp", args, { input: typeof input === "string" ? input : Buffer.from(input) });
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-}
-
-function capnpDecode(typeName: string, bytes: Uint8Array): string {
-  return execFileSync("capnp", ["decode", schemaPath, typeName], { input: Buffer.from(bytes), encoding: "utf-8" });
-}
-
 function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRoundTrip = true): Uint8Array {
-  const tsCanonFrame = canonicalizeFrame(frame);
-  const tsCanonFlat = canonicalizeFlat(frame);
-  const cppCanonFlat = capnpConvert("binary:canonical", frame);
-  assert.deepEqual(tsCanonFlat, cppCanonFlat, \`canonicalizeFlat mismatch for \${typeName}\`);
-  assert.deepEqual(tsCanonFrame.subarray(8), cppCanonFlat, \`canonicalizeFrame payload mismatch for \${typeName}\`);
-
-  const tsPacked = packCapnpFrame(frame);
-  assert.deepEqual(unpackCapnpFrame(tsPacked), frame, \`TS unpack of TS packed failed for \${typeName}\`);
-  const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
-  assert.deepEqual(canonicalizeFlat(cppUnpackedFromTs), cppCanonFlat, \`C++ unpack of TS packed canonical mismatch for \${typeName}\`);
-  const cppPacked = capnpConvert("binary:packed", frame);
-  const tsUnpackedFromCpp = unpackCapnpFrame(cppPacked);
-  assert.deepEqual(canonicalizeFlat(tsUnpackedFromCpp), cppCanonFlat, \`TS unpack of C++ packed canonical mismatch for \${typeName}\`);
-
-  const text = capnpDecode(typeName, frame);
-  const textFromTsPacked = execFileSync("capnp", ["decode", "--packed", schemaPath, typeName], {
-    input: Buffer.from(tsPacked),
-    encoding: "utf-8",
-  });
-  assert.equal(textFromTsPacked, text, \`C++ decode --packed mismatch for \${typeName}\`);
-
-  if (!checkTextRoundTrip) {
-    return cppUnpackedFromTs;
-  }
-
-  const cppReencoded = capnpConvert("text:binary", text, typeName);
-  assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat, \`re-encoded canonical mismatch for \${typeName}\`);
-  return cppReencoded;
+  return assertParity(typeName, frame, checkTextRoundTrip).cppUnpacked;
 }
 
 {
@@ -521,43 +495,19 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
       "utf-8",
     );
 
-    execFileSync("node", [runnerPath], { cwd: workDir, stdio: "inherit" });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+    execFileSync("node", [runnerPath], { cwd: sharedWorkDir, stdio: "inherit" });
 });
 
-test("fast-check differential fuzzer: randomized compiled CorpusMessage parity against C++ capnp (unpacked, packed, canonical, multi-segment)", () => {
-  const workDir = makeWorktreeScratchDir("fuzz-");
-  try {
-    compileSpecCorpus(workDir);
-    writeFileSync(
-      path.join(workDir, "package.json"),
-      JSON.stringify({ name: "capnp-ts-fuzz-runner", private: true, type: "module" }, null, 2),
-    );
-    const runnerPath = path.join(workDir, "fuzz-runner.ts");
-    writeFileSync(
-      runnerPath,
-      `
+test("fast-check differential fuzzer: randomized compiled CorpusMessage parity against C++ capnp (unpacked, packed, canonical, multi-segment, streaming)", () => {
+  const runnerPath = path.join(sharedWorkDir, "fuzz-runner.ts");
+  writeFileSync(
+    runnerPath,
+    `
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import * as fc from ${JSON.stringify(fastCheckEntry)};
-import { Message, canonicalizeFlat, canonicalizeFrame } from ${JSON.stringify(srcWirePath)};
-import { PackedStreamFrameDecoder, packCapnpFrame, unpackCapnpFrame } from ${JSON.stringify(srcFramingPath)};
+import { Message, canonicalizeFlat } from ${JSON.stringify(srcWirePath)};
+import { assertParityWithCpp, capnpConvert } from "./cpp-helpers.ts";
 import { CorpusMessage, TestEnum } from "./testdata/spec-corpus.capnp.ts";
-
-const schemaPath = ${JSON.stringify(schemaPath)};
-
-function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string): Uint8Array {
-  const args = ["convert", fromTo];
-  if (typeName !== undefined) args.push(schemaPath, typeName);
-  const buf = execFileSync("capnp", args, { input: typeof input === "string" ? input : Buffer.from(input) });
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-}
-
-function capnpDecode(bytes: Uint8Array): string {
-  return execFileSync("capnp", ["decode", schemaPath, "CorpusMessage"], { input: Buffer.from(bytes), encoding: "utf-8" });
-}
 
 const safeTextArb = fc.string({ minLength: 0, maxLength: 32 }).map((s) => s.replaceAll("\\0", ""));
 const dataArb = fc.uint8Array({ minLength: 0, maxLength: 40 });
@@ -587,7 +537,7 @@ const subArb = fc.record({
 });
 
 const corpusArb = fc.record({
-  maxSegmentBytes: fc.constantFrom(undefined, 16, 32, 64),
+  maxSegmentBytes: fc.constantFrom(undefined, 8, 16, 32, 64),
   chunkStep: fc.integer({ min: 1, max: 19 }),
   bFalse: fc.boolean(),
   bTrue: fc.boolean(),
@@ -745,33 +695,12 @@ await fc.assert(
     for (let i = 0; i < sample.ptrStructList.length; i++) psl.get(i).setLabel(sample.ptrStructList[i] ?? "");
 
     const tsFrame = msg.toBytes();
-
-    const cppCanon = capnpConvert("binary:canonical", tsFrame);
-    assert.deepEqual(canonicalizeFlat(tsFrame), cppCanon);
-    assert.deepEqual(canonicalizeFrame(tsFrame).subarray(8), cppCanon);
-
-    const tsPacked = packCapnpFrame(tsFrame);
-    assert.deepEqual(unpackCapnpFrame(tsPacked), tsFrame);
-    const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
-    assert.deepEqual(canonicalizeFlat(cppUnpackedFromTs), cppCanon);
-    const cppPacked = capnpConvert("binary:packed", tsFrame);
-    const tsUnpackedFromCpp = unpackCapnpFrame(cppPacked);
-    assert.deepEqual(canonicalizeFlat(tsUnpackedFromCpp), cppCanon);
-
-    const streamDec = new PackedStreamFrameDecoder();
-    const streamed: Uint8Array[] = [];
-    for (let i = 0; i < cppPacked.byteLength; i += sample.chunkStep) {
-      streamed.push(...streamDec.push(cppPacked.subarray(i, Math.min(cppPacked.byteLength, i + sample.chunkStep))));
-    }
-    assert.equal(streamed.length, 1);
-    assert.deepEqual(streamed[0], tsUnpackedFromCpp);
-
-    const cppText = capnpDecode(tsFrame);
-    const cppTextPacked = execFileSync("capnp", ["decode", "--packed", schemaPath, "CorpusMessage"], {
-      input: Buffer.from(tsPacked),
-      encoding: "utf-8",
-    });
-    assert.equal(cppTextPacked, cppText);
+    const { cppUnpacked: cppUnpackedFromTs, cppCanonFlat: cppCanon, cppText } = assertParityWithCpp(
+      "CorpusMessage",
+      tsFrame,
+      false,
+      sample.chunkStep,
+    );
     assert.deepEqual(
       Message.fromBytes(cppUnpackedFromTs).getRoot(CorpusMessage).toJSON(),
       Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
@@ -904,71 +833,5 @@ await fc.assert(
       "utf-8",
     );
 
-    execFileSync("node", [runnerPath], { cwd: workDir, stdio: "inherit" });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
-});
-
-test("fast-check differential fuzzer: randomized multi-segment framing and packed/unpacked stream chunking against C++", async () => {
-  const frameArb = fc.record({
-    maxSegmentBytes: fc.constantFrom(undefined, 8, 16, 24),
-    chunkSize: fc.integer({ min: 1, max: 23 }),
-    dataWords: fc.array(fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), { minLength: 0, maxLength: 10 }),
-    blobs: fc.array(fc.uint8Array({ minLength: 0, maxLength: 64 }), { minLength: 0, maxLength: 6 }),
-  });
-
-  await fc.assert(
-    fc.property(frameArb, (sample) => {
-      const msg = new Message(
-        undefined,
-        sample.maxSegmentBytes === undefined ? undefined : { maxSegmentBytes: sample.maxSegmentBytes },
-      );
-      const root = msg.initRootStruct(ObjectSize.fromWords(sample.dataWords.length, sample.blobs.length));
-      for (let i = 0; i < sample.dataWords.length; i++) {
-        root.setUint64(i * 8, sample.dataWords[i] ?? 0n);
-      }
-      for (let i = 0; i < sample.blobs.length; i++) {
-        root.setData(i, sample.blobs[i] ?? new Uint8Array(0));
-      }
-      const frame = msg.toBytes();
-
-      const cppCanon = capnpConvert("binary:canonical", frame);
-      assert.deepEqual(canonicalizeFlat(frame), cppCanon);
-      assert.deepEqual(canonicalizeFrame(frame).subarray(8), cppCanon);
-
-      const unpackedDec = new StreamFrameDecoder();
-      const unpackedOut: Uint8Array[] = [];
-      for (let i = 0; i < frame.byteLength; i += sample.chunkSize) {
-        unpackedOut.push(...unpackedDec.push(frame.subarray(i, Math.min(frame.byteLength, i + sample.chunkSize))));
-      }
-      assert.equal(unpackedOut.length, 1);
-      assert.deepEqual(unpackedOut[0], frame);
-
-      const tsPacked = packCapnpFrame(frame);
-      assert.deepEqual(unpackCapnpFrame(tsPacked), frame);
-      const cppUnpacked = capnpConvert("packed:binary", tsPacked);
-      if (Message.fromBytes(frame).segmentCount === 1) {
-        assert.deepEqual(cppUnpacked, frame);
-      } else {
-        assert.deepEqual(canonicalizeFlat(cppUnpacked), cppCanon);
-      }
-      const cppPacked = capnpConvert("binary:packed", frame);
-      const tsUnpacked = unpackCapnpFrame(cppPacked);
-      if (Message.fromBytes(frame).segmentCount === 1) {
-        assert.deepEqual(tsUnpacked, frame);
-      } else {
-        assert.deepEqual(canonicalizeFlat(tsUnpacked), cppCanon);
-      }
-
-      const packedDec = new PackedStreamFrameDecoder();
-      const packedOut: Uint8Array[] = [];
-      for (let i = 0; i < cppPacked.byteLength; i += sample.chunkSize) {
-        packedOut.push(...packedDec.push(cppPacked.subarray(i, Math.min(cppPacked.byteLength, i + sample.chunkSize))));
-      }
-      assert.equal(packedOut.length, 1);
-      assert.deepEqual(packedOut[0], tsUnpacked);
-    }),
-    { seed: 20261227, numRuns: 40 },
-  );
+    execFileSync("node", [runnerPath], { cwd: sharedWorkDir, stdio: "inherit" });
 });

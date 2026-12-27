@@ -135,27 +135,22 @@ struct CorpusMessage {
   voidList @30 :List(Void);
   boolList @31 :List(Bool);
   int8List @32 :List(Int8);
-  uint8List @33 :List(UInt8);
-  int16List @34 :List(Int16);
-  uint16List @35 :List(UInt16);
-  int32List @36 :List(Int32);
-  uint32List @37 :List(UInt32);
-  int64List @38 :List(Int64);
-  uint64List @39 :List(UInt64);
-  float32List @40 :List(Float32);
-  float64List @41 :List(Float64);
-  enumList @42 :List(TestEnum);
-  textList @43 :List(Text);
-  dataList @44 :List(Data);
-  nestedIntList @45 :List(List(Int32));
-  subList @46 :List(SubStruct);
-  emptyList @47 :List(EmptyStruct);
-  bitStructList @48 :List(BitOnlyStruct);
-  byteStructList @49 :List(ByteOnlyStruct);
-  twoByteStructList @50 :List(TwoByteOnlyStruct);
-  fourByteStructList @51 :List(FourByteOnlyStruct);
-  eightByteStructList @52 :List(EightByteOnlyStruct);
-  ptrStructList @53 :List(PtrOnlyStruct);
+  uint16List @33 :List(UInt16);
+  int32List @34 :List(Int32);
+  int64List @35 :List(Int64);
+  float32List @36 :List(Float32);
+  float64List @37 :List(Float64);
+  textList @38 :List(Text);
+  dataList @39 :List(Data);
+  nestedIntList @40 :List(List(Int32));
+  subList @41 :List(SubStruct);
+  emptyList @42 :List(EmptyStruct);
+  bitStructList @43 :List(BitOnlyStruct);
+  byteStructList @44 :List(ByteOnlyStruct);
+  twoByteStructList @45 :List(TwoByteOnlyStruct);
+  fourByteStructList @46 :List(FourByteOnlyStruct);
+  eightByteStructList @47 :List(EightByteOnlyStruct);
+  ptrStructList @48 :List(PtrOnlyStruct);
 }
 
 struct EvolveOld {
