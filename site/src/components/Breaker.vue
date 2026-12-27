@@ -57,9 +57,13 @@ watch(() => props.album, capture);
 
 <template>
   <section class="breaker">
-    <p class="label">02 / Wire format</p>
-    <h2>Break a wire frame</h2>
-    <p>Inspect the <code>openAlbum</code> call. Click a byte to invert its bits and see what the decoder accepts.</p>
+    <div class="section-head">
+      <div>
+        <p class="label">02 / Wire format</p>
+        <h2>Break a wire frame</h2>
+      </div>
+      <p>Inspect the <code>openAlbum</code> call. Click a byte to invert its bits and see what the decoder accepts.</p>
+    </div>
     <div class="console">
       <div class="toolbar">
         <div class="presets" role="group" aria-label="Wire encoding">

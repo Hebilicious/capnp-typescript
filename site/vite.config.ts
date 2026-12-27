@@ -34,7 +34,12 @@ export default defineConfig({
         highlight,
         transformSource: (source) => Object.entries(inserts).reduce((text, [name, value]) => text.replaceAll(name, value), source),
       },
-      headHtml: '<meta name="color-scheme" content="light"><meta name="theme-color" content="#f8fbff"><link rel="icon" href="/favicon.svg" type="image/svg+xml">',
+      headHtml: '<meta name="color-scheme" content="dark"><meta name="theme-color" content="#060a14"><link rel="icon" href="/favicon.svg" type="image/svg+xml">',
+      transformHtml(html, _page, { files }) {
+        const fonts = files.filter((file) => file.endsWith(".woff2"));
+        const preload = fonts.map((file) => `<link rel="preload" href="${file}" as="font" type="font/woff2" crossorigin>`);
+        return html.replace('<link rel="stylesheet"', preload.join("") + '<link rel="stylesheet"');
+      },
       plugins: [
         siteFiles({
           strict: true,
