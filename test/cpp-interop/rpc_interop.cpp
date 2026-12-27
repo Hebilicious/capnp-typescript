@@ -250,8 +250,6 @@ private:
   size_t bufEnd = 0;
 };
 
-// ---------------- Calculator Server Implementation ----------------
-
 class ValueImpl final : public Calculator::Value::Server {
 public:
   explicit ValueImpl(double v) : value(v) {}
@@ -384,8 +382,6 @@ public:
         });
   }
 };
-
-// ---------------- RpcInterop Server Implementation ----------------
 
 struct InteropStats {
   uint32_t activeTracked = 0;
@@ -569,8 +565,6 @@ private:
   std::map<std::string, HoldEntry> holds;
 };
 
-// ---------------- C++ Client Callback Implementation ----------------
-
 class TriplePlusOneImpl final : public Calculator::Function::Server {
 public:
   explicit TriplePlusOneImpl(uint32_t& callCount, bool& released)
@@ -610,8 +604,6 @@ private:
   std::vector<double>& seen;
 };
 
-// ---------------- Server & Client Runners ----------------
-
 int runServer(bool packed) {
   auto io = kj::setupAsyncIo();
   auto& waitScope = io.waitScope;
@@ -637,7 +629,6 @@ int runServer(bool packed) {
 }
 
 void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
-  // 1. 3-hop 1-RTT promise pipelining: interop.calculator().evaluate(literal(42)).read()
   {
     auto calcReq = interop.calculatorRequest();
     auto calc = calcReq.send().getCalc();
@@ -650,7 +641,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(v == 42.0, "3-hop pipelined literal failed", v);
   }
 
-  // 2. Pipelined operator + evaluate + read: 12 + 30 = 42
   {
     auto calc = interop.calculatorRequest().send().getCalc();
     auto opReq = calc.getOperatorRequest();
@@ -667,7 +657,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(v == 42.0, "pipelined add failed", v);
   }
 
-  // 3. WrappedValue nested struct pipelining
   {
     auto calc = interop.calculatorRequest().send().getCalc();
     auto wrapReq = calc.getWrappedRequest();
@@ -680,7 +669,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(v == 99.5, "wrapped pipelined value mismatch", v);
   }
 
-  // 4. defFunction: f(x, y) = (x + y) * 2
   {
     auto calc = interop.calculatorRequest().send().getCalc();
     auto addOpReq = calc.getOperatorRequest();
@@ -712,7 +700,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(v == 30.0, "defFunction direct call failed", v);
   }
 
-  // 5. Passing C++-hosted Function callback to TypeScript server
   {
     uint32_t callbackCalls = 0;
     bool callbackReleased = false;
@@ -731,7 +718,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     }
   }
 
-  // 6. Echo capability (Disembargo loopback + strict E-order: C++ -> TS -> C++)
   {
     std::vector<double> seenOrder;
     Calculator::Function::Client cppFunc = kj::heap<OrderRecordingFuncImpl>(seenOrder);
@@ -771,7 +757,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(postReq.send().wait(waitScope).getValue() == 16.0, "resolvedFn call failed");
   }
 
-  // 6b. Passing pipelined Value capability as previousResult parameter (receiverAnswer)
   {
     auto calc = interop.calculatorRequest().send().getCalc();
     auto opReq = calc.getOperatorRequest();
@@ -792,7 +777,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(v == 42.0, "previousResult pipelined param failed", v);
   }
 
-  // 7. Capability release tracking
   {
     {
       auto tracked = interop.createTrackedRequest().send().getCap();
@@ -809,7 +793,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(stats2.getActiveTracked() == 0, "expected 0 active tracked caps after drop");
   }
 
-  // 8. Finish cancellation (drop pending hold promise, verify TS AbortSignal fired)
   {
     {
       auto holdReq = interop.holdRequest();
@@ -820,7 +803,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
       waitHoldReq.setTag("cpp-cancel");
       auto started = waitHoldReq.send().wait(waitScope).getStarted();
       KJ_REQUIRE(started, "hold did not start");
-      // holdPromise drops here -> C++ sends Finish to TypeScript!
     }
     auto waitCancelReq = interop.waitForCanceledHoldRequest();
     waitCancelReq.setTag("cpp-cancel");
@@ -831,7 +813,6 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
     KJ_REQUIRE(stats.getCanceledHolds() >= 1, "expected canceledHolds >= 1");
   }
 
-  // 9. Exception propagation: FAILED and UNIMPLEMENTED
   {
     bool caughtFailed = false;
     try {
@@ -880,7 +861,7 @@ int runClient(uint16_t port, bool packed) {
   return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   try {

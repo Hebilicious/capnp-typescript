@@ -524,7 +524,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
   try {
     const boot = conn.bootstrap();
 
-    // 1. 3-hop 1-RTT promise pipelining: boot.calculator().evaluate(literal(42)).read()
     {
       const calcCall = boot.call(IFACE_RPC_INTEROP, 0, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
@@ -547,7 +546,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       (await calcCall.promise).release();
     }
 
-    // 2. Pipelined operator + evaluate + read: 12 + 30 = 42
     const calcResp = await boot.call(IFACE_RPC_INTEROP, 0, (root) => {
       initStructAtPtr(root, new ObjectSize(0, 0));
     }).promise;
@@ -581,7 +579,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       (await opCall.promise).release();
     }
 
-    // 3. Multi-hop struct-field pipelining: getWrapped(99.5).wrapped.value.read()
     {
       const wrapCall = calc.call(IFACE_CALCULATOR, 3, (root) => {
         const p = initStructAtPtr(root, new ObjectSize(0, 1));
@@ -599,7 +596,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       wrapRes.release();
     }
 
-    // 4. defFunction: f(x, y) = (x + y) * 2
     {
       const addOp = calc.call(IFACE_CALCULATOR, 2, (root) => {
         initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_ADD);
@@ -641,7 +637,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       (await mulOp.promise).release();
     }
 
-    // 5. Passing TypeScript-hosted Function callback to C++ server
     {
       let callbackCalls = 0;
       let resolveCallbackReleased: (() => void) | undefined;
@@ -683,7 +678,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       await callbackReleased;
     }
 
-    // 6. Echo capability (Disembargo loopback + strict E-order: TS -> C++ -> TS)
     {
       const seenOrder: number[] = [];
       const localFn: RpcCapability = {
@@ -745,7 +739,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       resolvedCap.release();
     }
 
-    // 6b. Passing pipelined Value capability as previousResult parameter (receiverAnswer)
     {
       const opCall = calc.call(IFACE_CALCULATOR, 2, (root) => {
         initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_ADD);
@@ -778,7 +771,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       (await opCall.promise).release();
     }
 
-    // 7. Capability release tracking on C++ server
     {
       const createRes = await boot.call(IFACE_RPC_INTEROP, 7, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
@@ -816,7 +808,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       stats2.release();
     }
 
-    // 8. Finish cancellation via AbortSignal against C++ server
     {
       const ac = new AbortController();
       const holdCall = boot.call(
@@ -854,7 +845,6 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       statsRes.release();
     }
 
-    // 9. Exception propagation: FAILED and UNIMPLEMENTED
     {
       await assert.rejects(
         () =>
