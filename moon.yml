@@ -18,7 +18,22 @@ tasks:
     outputs:
       - "dist/**/*"
 
+  gen-test-schemas:
+    description: "Compile testdata schemas into test/generated/ for typed tests."
+    command: "node"
+    args: ["scripts/gen-test-schemas.ts"]
+    inputs:
+      - "src/compiler.ts"
+      - "src/schema.ts"
+      - "src/wire.ts"
+      - "scripts/gen-test-schemas.ts"
+      - "testdata/calculator.capnp"
+      - "testdata/rpc-interop.capnp"
+    outputs:
+      - "test/generated/**/*"
+
   typecheck:
+    deps: ["gen-test-schemas"]
     description: "Run strict TypeScript typechecking."
     command: "pnpm"
     args: ["exec", "tsc", "--noEmit"]
@@ -31,6 +46,7 @@ tasks:
       - "package.json"
 
   lint:
+    deps: ["gen-test-schemas"]
     description: "Run type-aware oxlint across the repository."
     command: "pnpm"
     args: ["exec", "oxlint", "--type-aware", "--deny-warnings", "."]
@@ -44,6 +60,7 @@ tasks:
       - "package.json"
 
   test:
+    deps: ["gen-test-schemas"]
     description: "Run unit, Node transport, WebSocket, and C++ capnp framing/RPC interop tests."
     command: "node"
     args: ["--test", "test/*.test.ts"]

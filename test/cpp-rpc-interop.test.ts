@@ -4,69 +4,24 @@ import net from "node:net";
 import { test } from "node:test";
 
 import { streamCapnpTransport } from "../src/node.ts";
+import { RpcConnection, RpcExceptionError, RpcExceptionType } from "../src/rpc.ts";
 import type { CapnpConnectionTransport } from "../src/framing.ts";
 import { decodeRpcMessage } from "../src/rpc-schema.ts";
-import {
-  RpcConnection,
-  RpcExceptionError,
-  RpcExceptionType,
-  initChildStruct,
-  initStructAtPtr,
-  readChildStruct,
-  readInterfaceCapIndex,
-  readRootStruct,
-  writeInterfaceField,
-} from "../src/rpc.ts";
-import type { RpcCallContext, RpcCapability, RpcClientRef } from "../src/rpc.ts";
 import { RpcMethodNotImplementedError } from "../src/rpc-types.ts";
-import { Message, ObjectSize, Struct } from "../src/wire.ts";
+import type { RpcClient, RpcGetCap, RpcServerContext } from "../src/rpc-types.ts";
+import { Message } from "../src/wire.ts";
 import { ensureCppInteropBinary } from "./cpp-interop/build.ts";
+import {
+  Calculator,
+  Calculator_Expression,
+  Calculator_Expression_Which,
+  Calculator_Function_Server,
+  Calculator_Operator,
+  Calculator_Value_Server,
+} from "./generated/calculator.capnp.ts";
+import { RpcInterop, RpcInterop_Server, RpcInterop_Tracked_Server } from "./generated/rpc-interop.capnp.ts";
 
-const IFACE_RPC_INTEROP = 0xd046a3b72210e109n;
-const IFACE_TRACKED = 0xde2023dad6297803n;
-const IFACE_CALCULATOR = 0xc64a25475312bbb5n;
-const IFACE_VALUE = 0xa1a7fa2f807c2363n;
-const IFACE_FUNCTION = 0xac1462fa8bbb93can;
-
-const EXPR_SIZE = ObjectSize.fromWords(2, 2);
-const EXPR_WHICH_LITERAL = 0;
-const EXPR_WHICH_PREVIOUS_RESULT = 1;
-const EXPR_WHICH_PARAMETER = 2;
-const EXPR_WHICH_CALL = 3;
-
-const OP_ADD = 0;
-const OP_SUBTRACT = 1;
-const OP_MULTIPLY = 2;
-const OP_DIVIDE = 3;
-
-function writeLiteral(expr: Struct, value: number): void {
-  expr.setUint16(8, EXPR_WHICH_LITERAL);
-  expr.setFloat64(0, value);
-}
-
-function writeParameter(expr: Struct, index: number): void {
-  expr.setUint16(8, EXPR_WHICH_PARAMETER);
-  expr.setUint32(0, index);
-}
-
-function writePreviousResult(expr: Struct, valCapIndex: number): void {
-  expr.setUint16(8, EXPR_WHICH_PREVIOUS_RESULT);
-  writeInterfaceField(expr, 0, valCapIndex);
-}
-
-function writeCallExpr(
-  expr: Struct,
-  fnCapIndex: number,
-  paramCount: number,
-  buildParam: (index: number, paramStruct: Struct) => void,
-): void {
-  expr.setUint16(8, EXPR_WHICH_CALL);
-  writeInterfaceField(expr, 0, fnCapIndex);
-  const params = expr.initCompositeList(1, paramCount, EXPR_SIZE);
-  for (let i = 0; i < paramCount; i++) {
-    buildParam(i, params.getStruct(i));
-  }
-}
+const PROCESS_HANG_GUARD_MS = 20_000;
 
 interface HoldState {
   started: boolean;
@@ -81,7 +36,7 @@ interface ServerStats {
   canceledHolds: number;
 }
 
-function createTsInteropServer(): { capability: RpcCapability; stats: ServerStats } {
+function createTsInteropServer(): { capability: RpcInterop_Server; stats: ServerStats } {
   const stats: ServerStats = {
     activeTracked: 0,
     releasedTracked: 0,
@@ -93,240 +48,170 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
   function getOrCreateHold(tag: string): HoldState {
     let entry = holds.get(tag);
     if (entry === undefined) {
-      entry = {
-        started: false,
-        canceled: false,
-        startWaiters: [],
-        cancelWaiters: [],
-      };
+      entry = { started: false, canceled: false, startWaiters: [], cancelWaiters: [] };
       holds.set(tag, entry);
     }
     return entry;
   }
 
-  function makeValueCap(val: number): RpcCapability {
-    return {
-      call: (ifaceId, methodId) => {
-        if (ifaceId !== IFACE_VALUE || methodId !== 0) {
-          throw new RpcMethodNotImplementedError(ifaceId, methodId);
-        }
-        return {
-          build: (root) => {
-            const res = initStructAtPtr(root, ObjectSize.fromWords(1, 0));
-            res.setFloat64(0, val);
-          },
-        };
+  function makeValueServer(val: number): Calculator_Value_Server {
+    return new Calculator.Value.Server({
+      read: (_params, results) => {
+        results.setValue(val);
       },
-    };
+    });
   }
 
   async function evalExpr(
-    expr: Struct,
+    expr: Calculator_Expression,
     fnParams: readonly number[],
-    getCap: (index: number) => RpcClientRef | null,
+    getCap: RpcGetCap,
   ): Promise<number> {
-    const which = expr.getUint16(8);
-    if (which === EXPR_WHICH_LITERAL) {
-      return expr.getFloat64(0);
-    }
-    if (which === EXPR_WHICH_PREVIOUS_RESULT) {
-      const capIndex = readInterfaceCapIndex(expr, 0);
-      const valClient = capIndex === undefined ? null : getCap(capIndex);
-      if (valClient === null) {
-        throw new RpcExceptionError("Missing previousResult capability", RpcExceptionType.FAILED);
-      }
-      try {
-        const readRes = await valClient.call(IFACE_VALUE, 0, (root) => {
-          initStructAtPtr(root, new ObjectSize(0, 0));
-        }).promise;
+    switch (expr.which()) {
+      case Calculator_Expression_Which.LITERAL:
+        return expr.getLiteral();
+      case Calculator_Expression_Which.PREVIOUS_RESULT: {
+        const valClient = expr.getPreviousResultClient(getCap);
+        if (valClient === null) {
+          throw new RpcExceptionError("Missing previousResult capability", RpcExceptionType.FAILED);
+        }
         try {
-          return readRootStruct(readRes.content).getFloat64(0);
-        } finally {
-          readRes.release();
-        }
-      } finally {
-        valClient.release();
-      }
-    }
-    if (which === EXPR_WHICH_PARAMETER) {
-      const idx = expr.getUint32(0);
-      const v = fnParams[idx];
-      if (v === undefined) {
-        throw new RpcExceptionError(`Parameter ${idx} out of range`, RpcExceptionType.FAILED);
-      }
-      return v;
-    }
-    if (which === EXPR_WHICH_CALL) {
-      const capIndex = readInterfaceCapIndex(expr, 0);
-      const fnClient = capIndex === undefined ? null : getCap(capIndex);
-      if (fnClient === null) {
-        throw new RpcExceptionError("Missing function capability", RpcExceptionType.FAILED);
-      }
-      try {
-        const paramsList = expr.getList(1);
-        const evaluated: number[] = [];
-        for (let i = 0; i < paramsList.length; i++) {
-          evaluated.push(await evalExpr(paramsList.getStruct(i), fnParams, getCap));
-        }
-        const callRes = await fnClient.call(IFACE_FUNCTION, 0, (root) => {
-          const p = initStructAtPtr(root, new ObjectSize(0, 1));
-          const list = p.getPointer(0).initFloat64List(evaluated.length);
-          for (let i = 0; i < evaluated.length; i++) {
-            list.set(i, evaluated[i] ?? 0);
+          const readRes = await valClient.read();
+          try {
+            return readRes.results.getValue();
+          } finally {
+            readRes.release();
           }
-        }).promise;
-        try {
-          return readRootStruct(callRes.content).getFloat64(0);
         } finally {
-          callRes.release();
+          valClient.release();
         }
-      } finally {
-        fnClient.release();
+      }
+      case Calculator_Expression_Which.PARAMETER: {
+        const idx = expr.getParameter();
+        const v = fnParams[idx];
+        if (v === undefined) {
+          throw new RpcExceptionError(`Parameter ${idx} out of range`, RpcExceptionType.FAILED);
+        }
+        return v;
+      }
+      case Calculator_Expression_Which.CALL: {
+        const call = expr.getCall();
+        const fnClient = call.getFunctionClient(getCap);
+        if (fnClient === null) {
+          throw new RpcExceptionError("Missing function capability", RpcExceptionType.FAILED);
+        }
+        try {
+          const paramsList = call.getParams();
+          const evaluated: number[] = [];
+          for (let i = 0; i < paramsList.length; i++) {
+            evaluated.push(await evalExpr(paramsList.get(i), fnParams, getCap));
+          }
+          const callRes = await fnClient.call({ params: evaluated });
+          try {
+            return callRes.results.getValue();
+          } finally {
+            callRes.release();
+          }
+        } finally {
+          fnClient.release();
+        }
       }
     }
-    throw new RpcExceptionError(`Unknown expression discriminant ${which}`, RpcExceptionType.FAILED);
   }
 
-  function makeOperatorCap(op: number): RpcCapability {
-    return {
-      call: (ifaceId, methodId, params) => {
-        if (ifaceId !== IFACE_FUNCTION || methodId !== 0) {
-          throw new RpcMethodNotImplementedError(ifaceId, methodId);
-        }
-        const list = readRootStruct(params).getPointer(0).getFloat64List();
+  function makeOperatorServer(op: Calculator_Operator): Calculator_Function_Server {
+    return new Calculator.Function.Server({
+      call: (params, results) => {
+        const list = params.getParams();
         if (list.length !== 2) {
           throw new RpcExceptionError("Expected 2 parameters", RpcExceptionType.FAILED);
         }
         const a = list.get(0);
         const b = list.get(1);
-        let result = 0;
-        if (op === OP_ADD) result = a + b;
-        else if (op === OP_SUBTRACT) result = a - b;
-        else if (op === OP_MULTIPLY) result = a * b;
-        else if (op === OP_DIVIDE) result = a / b;
-        else throw new RpcExceptionError(`Unknown operator ${op}`, RpcExceptionType.FAILED);
-        return {
-          build: (root) => {
-            initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setFloat64(0, result);
-          },
-        };
+        let value = 0;
+        if (op === Calculator_Operator.ADD) value = a + b;
+        else if (op === Calculator_Operator.SUBTRACT) value = a - b;
+        else if (op === Calculator_Operator.MULTIPLY) value = a * b;
+        else if (op === Calculator_Operator.DIVIDE) value = a / b;
+        results.setValue(value);
       },
-    };
+    });
   }
 
-  function collectExprCaps(expr: Struct, ctx: RpcCallContext, saved: Map<number, RpcClientRef>): void {
-    const which = expr.getUint16(8);
-    if (which === EXPR_WHICH_PREVIOUS_RESULT || which === EXPR_WHICH_CALL) {
-      const idx = readInterfaceCapIndex(expr, 0);
+  function collectExprCaps(expr: Calculator_Expression, ctx: RpcServerContext, saved: Map<number, RpcClient>): void {
+    const which = expr.which();
+    if (which === Calculator_Expression_Which.PREVIOUS_RESULT) {
+      const idx = expr.getPreviousResultCapIndex();
       if (idx !== undefined && !saved.has(idx)) {
         const cap = ctx.getCap(idx);
         if (cap !== null) saved.set(idx, cap);
       }
-      if (which === EXPR_WHICH_CALL) {
-        const list = expr.getList(1);
-        for (let i = 0; i < list.length; i++) {
-          collectExprCaps(list.getStruct(i), ctx, saved);
-        }
+    } else if (which === Calculator_Expression_Which.CALL) {
+      const call = expr.getCall();
+      const idx = call.getFunctionCapIndex();
+      if (idx !== undefined && !saved.has(idx)) {
+        const cap = ctx.getCap(idx);
+        if (cap !== null) saved.set(idx, cap);
+      }
+      const list = call.getParams();
+      for (let i = 0; i < list.length; i++) {
+        collectExprCaps(list.get(i), ctx, saved);
       }
     }
   }
 
-  const calculatorCap: RpcCapability = {
-    call: async (ifaceId, methodId, params, ctx) => {
-      if (ifaceId !== IFACE_CALCULATOR) {
-        throw new RpcMethodNotImplementedError(ifaceId, methodId);
-      }
-      const root = readRootStruct(params);
-      if (methodId === 0) {
-        const val = await evalExpr(readChildStruct(root, 0), [], (idx) => ctx.getCap(idx));
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(makeValueCap(val)));
-          },
-        };
-      }
-      if (methodId === 1) {
-        const paramCount = root.getUint32(0);
-        const bodyStruct = readChildStruct(root, 0);
-        const savedMsg = new Message();
-        savedMsg.rootPointer().setStruct(bodyStruct);
-        const savedCaps = new Map<number, RpcClientRef>();
-        collectExprCaps(bodyStruct, ctx, savedCaps);
-        const fnCap: RpcCapability = {
-          call: async (fnIface, fnMethod, fnParams) => {
-            if (fnIface !== IFACE_FUNCTION || fnMethod !== 0) {
-              throw new RpcMethodNotImplementedError(fnIface, fnMethod);
-            }
-            const list = readRootStruct(fnParams).getPointer(0).getFloat64List();
-            if (list.length !== paramCount) {
-              throw new RpcExceptionError("Wrong number of parameters", RpcExceptionType.FAILED);
-            }
-            const args: number[] = [];
-            for (let i = 0; i < list.length; i++) args.push(list.get(i));
-            const val = await evalExpr(savedMsg.getRootStruct(), args, (idx) => {
-              const cap = savedCaps.get(idx);
-              if (cap === undefined) return null;
-              return {
-                call: (i, m, b, o) => cap.call(i, m, b, o),
-                release: () => {},
-              };
-            });
-            return {
-              build: (outRoot) => {
-                initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setFloat64(0, val);
-              },
-            };
-          },
-          onRelease: () => {
-            for (const cap of savedCaps.values()) cap.release();
-            savedCaps.clear();
-          },
-        };
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(fnCap));
-          },
-        };
-      }
-      if (methodId === 2) {
-        const op = root.getUint16(0);
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(makeOperatorCap(op)));
-          },
-        };
-      }
-      if (methodId === 3) {
-        const val = await evalExpr(readChildStruct(root, 0), [], (idx) => ctx.getCap(idx));
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            const wrapped = initChildStruct(res, 0, new ObjectSize(0, 2));
-            wrapped.setText(0, "wrapped");
-            writeInterfaceField(wrapped, 1, exportCap(makeValueCap(val)));
-          },
-        };
-      }
-      throw new RpcMethodNotImplementedError(ifaceId, methodId);
+  const calculatorServer = new Calculator.Server({
+    evaluate: async (params, results, ctx) => {
+      const val = await evalExpr(params.getExpression(), [], ctx.getCap);
+      results.setValueCapIndex(ctx.exportCap(makeValueServer(val)));
     },
-  };
+    defFunction: (params, results, ctx) => {
+      const paramCount = params.getParamCount();
+      const body = params.getBody();
+      const savedMsg = new Message();
+      savedMsg.rootPointer().setStruct(body);
+      const savedCaps = new Map<number, RpcClient>();
+      collectExprCaps(body, ctx, savedCaps);
 
-  function makeTrackedCap(): RpcCapability {
+      const fnServer = new Calculator.Function.Server({
+        call: async (fnParams, fnResults) => {
+          const list = fnParams.getParams();
+          if (list.length !== paramCount) {
+            throw new RpcExceptionError("Wrong number of parameters", RpcExceptionType.FAILED);
+          }
+          const args: number[] = [];
+          for (let i = 0; i < list.length; i++) args.push(list.get(i));
+          const val = await evalExpr(savedMsg.getRoot(Calculator_Expression), args, (idx) => {
+            const cap = savedCaps.get(idx);
+            if (cap === undefined) return null;
+            return { call: (i, m, b, o) => cap.call(i, m, b, o), release: () => {} };
+          });
+          fnResults.setValue(val);
+        },
+        onRelease: () => {
+          for (const cap of savedCaps.values()) cap.release();
+          savedCaps.clear();
+        },
+      });
+      results.setFuncCapIndex(ctx.exportCap(fnServer));
+    },
+    getOperator: (params, results, ctx) => {
+      results.setFuncCapIndex(ctx.exportCap(makeOperatorServer(params.getOp())));
+    },
+    getWrapped: async (params, results, ctx) => {
+      const val = await evalExpr(params.getExpression(), [], ctx.getCap);
+      const wrapped = results.initWrapped();
+      wrapped.setLabel("wrapped");
+      wrapped.setValueCapIndex(ctx.exportCap(makeValueServer(val)));
+    },
+  });
+
+  function makeTrackedServer(): RpcInterop_Tracked_Server {
     stats.activeTracked += 1;
     let released = false;
-    return {
-      call: (ifaceId, methodId) => {
-        if (ifaceId !== IFACE_TRACKED || methodId !== 0) {
-          throw new RpcMethodNotImplementedError(ifaceId, methodId);
-        }
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, new ObjectSize(0, 1)).setText(0, "pong");
-          },
-        };
+    return new RpcInterop.Tracked.Server({
+      ping: (_params, results) => {
+        results.setReply("pong");
       },
       onRelease: () => {
         if (released) return;
@@ -341,131 +226,87 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
           }
         }
       },
-    };
+    });
   }
 
-  const interopCap: RpcCapability = {
-    call: async (ifaceId, methodId, params, ctx) => {
-      if (ifaceId !== IFACE_RPC_INTEROP) {
-        throw new RpcMethodNotImplementedError(ifaceId, methodId);
-      }
-      const root = readRootStruct(params);
-      if (methodId === 0) {
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(calculatorCap));
-          },
-        };
-      }
-      if (methodId === 1) {
-        throw new RpcExceptionError(root.getText(0), RpcExceptionType.FAILED);
-      }
-      if (methodId === 2) {
-        throw new RpcMethodNotImplementedError(ifaceId, methodId);
-      }
-      if (methodId === 3) {
-        const tag = root.getText(0);
-        const entry = getOrCreateHold(tag);
-        entry.started = true;
-        for (const w of entry.startWaiters.splice(0)) w();
-        await new Promise<never>((_resolve, reject) => {
-          const onAbort = () => {
-            if (!entry.canceled) {
-              entry.canceled = true;
-              stats.canceledHolds += 1;
-              for (const w of entry.cancelWaiters.splice(0)) w();
-            }
-            reject(new RpcExceptionError("hold canceled", RpcExceptionType.FAILED));
-          };
-          if (ctx.signal.aborted) {
-            onAbort();
-            return;
+  const interopServer = new RpcInterop.Server({
+    calculator: (_params, results, ctx) => {
+      results.setCalcCapIndex(ctx.exportCap(calculatorServer));
+    },
+    fail: (params) => {
+      throw new RpcExceptionError(params.getMessage(), RpcExceptionType.FAILED);
+    },
+    unimplementedOp: () => {
+      throw new RpcMethodNotImplementedError(RpcInterop.interfaceId, 2);
+    },
+    hold: async (params, _results, ctx) => {
+      const entry = getOrCreateHold(params.getTag());
+      entry.started = true;
+      for (const w of entry.startWaiters.splice(0)) w();
+      await new Promise<never>((_resolve, reject) => {
+        const onAbort = () => {
+          if (!entry.canceled) {
+            entry.canceled = true;
+            stats.canceledHolds += 1;
+            for (const w of entry.cancelWaiters.splice(0)) w();
           }
-          ctx.signal.addEventListener("abort", onAbort, { once: true });
+          reject(new RpcExceptionError("hold canceled", RpcExceptionType.FAILED));
+        };
+        if (ctx.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    waitForHold: async (params, results) => {
+      const entry = getOrCreateHold(params.getTag());
+      if (!entry.started) {
+        await new Promise<void>((resolve) => {
+          entry.startWaiters.push(resolve);
         });
       }
-      if (methodId === 4) {
-        const tag = root.getText(0);
-        const entry = getOrCreateHold(tag);
-        if (!entry.started) {
-          await new Promise<void>((resolve) => {
-            entry.startWaiters.push(resolve);
-          });
-        }
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setBool(0, true);
-          },
-        };
-      }
-      if (methodId === 5) {
-        const tag = root.getText(0);
-        const entry = getOrCreateHold(tag);
-        if (!entry.canceled) {
-          await new Promise<void>((resolve) => {
-            entry.cancelWaiters.push(resolve);
-          });
-        }
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setBool(0, true);
-          },
-        };
-      }
-      if (methodId === 6) {
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(makeTrackedCap()));
-          },
-        };
-      }
-      if (methodId === 7) {
-        const target = root.getUint32(0);
-        const count = stats.releasedTracked >= target
-          ? stats.releasedTracked
-          : await new Promise<number>((resolve) => {
-              releaseWaiters.push({ target, resolve });
-            });
-        return {
-          build: (outRoot) => {
-            initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setUint32(0, count);
-          },
-        };
-      }
-      if (methodId === 8) {
-        return {
-          build: (outRoot) => {
-            const res = initStructAtPtr(outRoot, ObjectSize.fromWords(2, 0));
-            res.setUint32(0, stats.activeTracked);
-            res.setUint32(4, stats.releasedTracked);
-            res.setUint32(8, stats.canceledHolds);
-          },
-        };
-      }
-      if (methodId === 9) {
-        const idx = readInterfaceCapIndex(root, 0);
-        const fnClient = idx === undefined ? null : ctx.getCap(idx);
-        if (fnClient === null) {
-          throw new RpcExceptionError("Missing func parameter", RpcExceptionType.FAILED);
-        }
-        return {
-          build: (outRoot, exportCap) => {
-            const res = initStructAtPtr(outRoot, new ObjectSize(0, 1));
-            writeInterfaceField(res, 0, exportCap(fnClient));
-            fnClient.release();
-          },
-        };
-      }
-      throw new RpcMethodNotImplementedError(ifaceId, methodId);
+      results.setStarted(true);
     },
-  };
+    waitForCanceledHold: async (params, results) => {
+      const entry = getOrCreateHold(params.getTag());
+      if (!entry.canceled) {
+        await new Promise<void>((resolve) => {
+          entry.cancelWaiters.push(resolve);
+        });
+      }
+      results.setCanceled(true);
+    },
+    createTracked: (_params, results, ctx) => {
+      results.setCapCapIndex(ctx.exportCap(makeTrackedServer()));
+    },
+    waitForRelease: async (params, results) => {
+      const target = params.getTargetCount();
+      const count = stats.releasedTracked >= target
+        ? stats.releasedTracked
+        : await new Promise<number>((resolve) => {
+            releaseWaiters.push({ target, resolve });
+          });
+      results.setReleased(count);
+    },
+    getStats: (_params, results) => {
+      results.setActiveTracked(stats.activeTracked);
+      results.setReleasedTracked(stats.releasedTracked);
+      results.setCanceledHolds(stats.canceledHolds);
+    },
+    echoFunction: (params, results, ctx) => {
+      const idx = params.getFuncCapIndex();
+      const fnClient = idx === undefined ? null : ctx.getCap(idx);
+      if (fnClient === null) {
+        throw new RpcExceptionError("Missing func parameter", RpcExceptionType.FAILED);
+      }
+      results.setFuncCapIndex(ctx.exportCap(fnClient));
+      fnClient.release();
+    },
+  });
 
-  return { capability: interopCap, stats };
+  return { capability: interopServer, stats };
 }
-
-const PROCESS_HANG_GUARD_MS = 20_000;
 
 function withHangGuard<T>(promise: Promise<T>, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -572,363 +413,257 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
     conn = clientConn;
     await withHangGuard(
       (async () => {
-        const boot = clientConn.bootstrap();
+        const boot = new RpcInterop.Client(clientConn.bootstrap());
 
-    {
-      const calcCall = boot.call(IFACE_RPC_INTEROP, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      });
-      const calcPipe = calcCall.pipeline(0);
-      const evalCall = calcPipe.call(IFACE_CALCULATOR, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        writeLiteral(initChildStruct(p, 0, EXPR_SIZE), 42);
-      });
-      const valPipe = evalCall.pipeline(0);
-      const readCall = valPipe.call(IFACE_VALUE, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      });
+        {
+          const calcCall = boot.calculator();
+          const calcPipe = calcCall.calc();
+          const evalCall = calcPipe.evaluate({ expression: { literal: 42 } });
+          const valPipe = evalCall.value();
+          const readCall = valPipe.read();
 
-      const txCalcIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === calcCall.questionId);
-      const txEvalIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === evalCall.questionId && e.targetQid === calcCall.questionId);
-      const txReadIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === readCall.questionId && e.targetQid === evalCall.questionId);
-      const rxCalcIdx = wireLog.findIndex((e) => e.dir === "rx" && e.kind === "return" && e.qid === calcCall.questionId);
-      assert.ok(txCalcIdx >= 0 && txEvalIdx > txCalcIdx && txReadIdx > txEvalIdx, "expected 3-hop pipelined Call frames on wire");
-      assert.equal(rxCalcIdx, -1, "expected all 3 pipelined Calls transmitted before first Return arrived (1-RTT)");
+          const txCalcIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === calcCall.questionId);
+          const txEvalIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === evalCall.questionId && e.targetQid === calcCall.questionId);
+          const txReadIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === readCall.questionId && e.targetQid === evalCall.questionId);
+          const rxCalcIdx = wireLog.findIndex((e) => e.dir === "rx" && e.kind === "return" && e.qid === calcCall.questionId);
+          assert.ok(txCalcIdx >= 0 && txEvalIdx > txCalcIdx && txReadIdx > txEvalIdx, "expected 3-hop pipelined Call frames on wire");
+          assert.equal(rxCalcIdx, -1, "expected all 3 pipelined Calls transmitted before first Return arrived (1-RTT)");
 
-      const readRes = await readCall.promise;
-      assert.equal(readRootStruct(readRes.content).getFloat64(0), 42);
-      readRes.release();
-      valPipe.release();
-      (await evalCall.promise).release();
-      calcPipe.release();
-      (await calcCall.promise).release();
-    }
+          const readRes = await readCall;
+          assert.equal(readRes.results.getValue(), 42);
+          readRes.release();
+          valPipe.release();
+          (await evalCall).release();
+          calcPipe.release();
+          (await calcCall).release();
+        }
 
-    const calcResp = await boot.call(IFACE_RPC_INTEROP, 0, (root) => {
-      initStructAtPtr(root, new ObjectSize(0, 0));
-    }).promise;
-    const calcCapIdx = readInterfaceCapIndex(readRootStruct(calcResp.content), 0);
-    assert.notEqual(calcCapIdx, undefined);
-    const calc = calcResp.getCap(calcCapIdx ?? 0);
-    assert.ok(calc !== null);
-    calcResp.release();
+        const calcResp = await boot.calculator();
+        const calc = calcResp.results.getCalcClient(calcResp.getCap);
+        assert.ok(calc !== null);
+        calcResp.release();
 
-    {
-      const opCall = calc.call(IFACE_CALCULATOR, 2, (root) => {
-        initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_ADD);
-      });
-      const addPipe = opCall.pipeline(0);
-      const evalCall = calc.call(IFACE_CALCULATOR, 0, (root, addCap) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        const expr = initChildStruct(p, 0, EXPR_SIZE);
-        writeCallExpr(expr, addCap(addPipe), 2, (i, arg) => {
-          writeLiteral(arg, i === 0 ? 12 : 30);
-        });
-      });
-      const valPipe = evalCall.pipeline(0);
-      const readRes = await valPipe.call(IFACE_VALUE, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(readRes.content).getFloat64(0), 42);
-      readRes.release();
-      valPipe.release();
-      (await evalCall.promise).release();
-      addPipe.release();
-      (await opCall.promise).release();
-    }
+        {
+          const opCall = calc.getOperator({ op: Calculator_Operator.ADD });
+          const addPipe = opCall.func();
+          const evalCall = calc.evaluate((p, addCap) => {
+            const call = p.initExpression().initCall();
+            call.setFunctionCapIndex(addCap(addPipe.client));
+            const args = call.initParams(2);
+            args.get(0).setLiteral(12);
+            args.get(1).setLiteral(30);
+          });
+          const valPipe = evalCall.value();
+          const readRes = await valPipe.read();
+          assert.equal(readRes.results.getValue(), 42);
+          readRes.release();
+          valPipe.release();
+          (await evalCall).release();
+          addPipe.release();
+          (await opCall).release();
+        }
 
-    {
-      const wrapCall = calc.call(IFACE_CALCULATOR, 3, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        writeLiteral(initChildStruct(p, 0, EXPR_SIZE), 99.5);
-      });
-      const wrappedValPipe = wrapCall.pipeline(0, 1);
-      const readCall = wrappedValPipe.call(IFACE_VALUE, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      });
-      const [wrapRes, readRes] = await Promise.all([wrapCall.promise, readCall.promise]);
-      assert.equal(readChildStruct(readRootStruct(wrapRes.content), 0).getText(0), "wrapped");
-      assert.equal(readRootStruct(readRes.content).getFloat64(0), 99.5);
-      readRes.release();
-      wrappedValPipe.release();
-      wrapRes.release();
-    }
+        {
+          const wrapCall = calc.getWrapped({ expression: { literal: 99.5 } });
+          const wrappedValPipe = wrapCall.wrapped().value();
+          const readCall = wrappedValPipe.read();
+          const [wrapRes, readRes] = await Promise.all([wrapCall, readCall]);
+          assert.equal(wrapRes.results.getWrapped().getLabel(), "wrapped");
+          assert.equal(readRes.results.getValue(), 99.5);
+          readRes.release();
+          wrappedValPipe.release();
+          wrapRes.release();
+        }
 
-    {
-      const addOp = calc.call(IFACE_CALCULATOR, 2, (root) => {
-        initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_ADD);
-      });
-      const mulOp = calc.call(IFACE_CALCULATOR, 2, (root) => {
-        initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_MULTIPLY);
-      });
-      const addFn = addOp.pipeline(0);
-      const mulFn = mulOp.pipeline(0);
-      const defCall = calc.call(IFACE_CALCULATOR, 1, (root, addCap) => {
-        const p = initStructAtPtr(root, ObjectSize.fromWords(1, 1));
-        p.setUint32(0, 2);
-        const body = initChildStruct(p, 0, EXPR_SIZE);
-        writeCallExpr(body, addCap(mulFn), 2, (i, arg) => {
-          if (i === 0) {
-            writeCallExpr(arg, addCap(addFn), 2, (j, inner) => {
-              writeParameter(inner, j);
-            });
-          } else {
-            writeLiteral(arg, 2);
-          }
-        });
-      });
-      const fnPipe = defCall.pipeline(0);
-      const fnCall = fnPipe.call(IFACE_FUNCTION, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        const list = p.getPointer(0).initFloat64List(2);
-        list.set(0, 10);
-        list.set(1, 5);
-      });
-      const res = await fnCall.promise;
-      assert.equal(readRootStruct(res.content).getFloat64(0), 30);
-      res.release();
-      fnPipe.release();
-      (await defCall.promise).release();
-      addFn.release();
-      mulFn.release();
-      (await addOp.promise).release();
-      (await mulOp.promise).release();
-    }
+        {
+          const addOp = calc.getOperator({ op: Calculator_Operator.ADD });
+          const mulOp = calc.getOperator({ op: Calculator_Operator.MULTIPLY });
+          const addFn = addOp.func();
+          const mulFn = mulOp.func();
+          const defCall = calc.defFunction((p, addCap) => {
+            p.setParamCount(2);
+            const outer = p.initBody().initCall();
+            outer.setFunctionCapIndex(addCap(mulFn.client));
+            const outerArgs = outer.initParams(2);
+            const inner = outerArgs.get(0).initCall();
+            inner.setFunctionCapIndex(addCap(addFn.client));
+            const innerArgs = inner.initParams(2);
+            innerArgs.get(0).setParameter(0);
+            innerArgs.get(1).setParameter(1);
+            outerArgs.get(1).setLiteral(2);
+          });
+          const fnPipe = defCall.func();
+          const res = await fnPipe.call({ params: [10, 5] });
+          assert.equal(res.results.getValue(), 30);
+          res.release();
+          fnPipe.release();
+          (await defCall).release();
+          addFn.release();
+          mulFn.release();
+          (await addOp).release();
+          (await mulOp).release();
+        }
 
-    {
-      let callbackCalls = 0;
-      let resolveCallbackReleased: (() => void) | undefined;
-      const callbackReleased = new Promise<void>((resolve) => {
-        resolveCallbackReleased = resolve;
-      });
-      const tsFunc: RpcCapability = {
-        call: (ifaceId, methodId, params) => {
-          assert.equal(ifaceId, IFACE_FUNCTION);
-          assert.equal(methodId, 0);
-          callbackCalls += 1;
-          const x = readRootStruct(params).getPointer(0).getFloat64List().get(0);
-          return {
-            build: (outRoot) => {
-              initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setFloat64(0, x * 3 + 1);
+        {
+          let callbackCalls = 0;
+          let resolveCallbackReleased: (() => void) | undefined;
+          const callbackReleased = new Promise<void>((resolve) => {
+            resolveCallbackReleased = resolve;
+          });
+          const tsFunc = new Calculator.Function.Server({
+            call: (params, results) => {
+              callbackCalls += 1;
+              results.setValue(params.getParams().get(0) * 3 + 1);
             },
-          };
-        },
-        onRelease: () => {
-          resolveCallbackReleased?.();
-        },
-      };
-      const evalCall = calc.call(IFACE_CALCULATOR, 0, (root, addCap) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        const expr = initChildStruct(p, 0, EXPR_SIZE);
-        writeCallExpr(expr, addCap(tsFunc), 1, (_i, arg) => {
-          writeLiteral(arg, 7);
-        });
-      });
-      const valPipe = evalCall.pipeline(0);
-      const readRes = await valPipe.call(IFACE_VALUE, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(readRes.content).getFloat64(0), 22);
-      assert.equal(callbackCalls, 1);
-      readRes.release();
-      valPipe.release();
-      (await evalCall.promise).release();
-      await callbackReleased;
-    }
-
-    {
-      const seenOrder: number[] = [];
-      const localFn: RpcCapability = {
-        call: (_iface, _method, params) => {
-          const x = readRootStruct(params).getPointer(0).getFloat64List().get(0);
-          seenOrder.push(x);
-          return {
-            build: (outRoot) => {
-              initStructAtPtr(outRoot, ObjectSize.fromWords(1, 0)).setFloat64(0, x * 3 + 1);
+            onRelease: () => {
+              resolveCallbackReleased?.();
             },
-          };
-        },
-      };
-      const echoCall = boot.call(IFACE_RPC_INTEROP, 9, (root, addCap) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        writeInterfaceField(p, 0, addCap(localFn));
-      });
-      const echoedPipe = echoCall.pipeline(0);
-      const pipeCall1 = echoedPipe.call(IFACE_FUNCTION, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        p.getPointer(0).initFloat64List(1).set(0, 1);
-      });
-      const pipeCall2 = echoedPipe.call(IFACE_FUNCTION, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        p.getPointer(0).initFloat64List(1).set(0, 2);
-      });
-      const echoRes = await echoCall.promise;
-      const resolvedIdx = readInterfaceCapIndex(readRootStruct(echoRes.content), 0);
-      assert.notEqual(resolvedIdx, undefined);
-      const resolvedCap = echoRes.getCap(resolvedIdx ?? 0);
-      assert.ok(resolvedCap !== null);
-      echoRes.release();
+          });
+          const evalCall = calc.evaluate((p, addCap) => {
+            const call = p.initExpression().initCall();
+            call.setFunctionCapIndex(addCap(tsFunc));
+            call.initParams(1).get(0).setLiteral(7);
+          });
+          const valPipe = evalCall.value();
+          const readRes = await valPipe.read();
+          assert.equal(readRes.results.getValue(), 22);
+          assert.equal(callbackCalls, 1);
+          readRes.release();
+          valPipe.release();
+          (await evalCall).release();
+          await callbackReleased;
+        }
 
-      const directCall3 = resolvedCap.call(IFACE_FUNCTION, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        p.getPointer(0).initFloat64List(1).set(0, 3);
-      });
-      const directCall4 = resolvedCap.call(IFACE_FUNCTION, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        p.getPointer(0).initFloat64List(1).set(0, 4);
-      });
+        {
+          const seenOrder: number[] = [];
+          const localFn = new Calculator.Function.Server({
+            call: (params, results) => {
+              const x = params.getParams().get(0);
+              seenOrder.push(x);
+              results.setValue(x * 3 + 1);
+            },
+          });
+          const echoCall = boot.echoFunction((p, addCap) => {
+            p.setFuncCapIndex(addCap(localFn));
+          });
+          const echoedPipe = echoCall.func();
+          const pipeCall1 = echoedPipe.call({ params: [1] });
+          const pipeCall2 = echoedPipe.call({ params: [2] });
+          const echoRes = await echoCall;
+          const resolvedCap = echoRes.results.getFuncClient(echoRes.getCap);
+          assert.ok(resolvedCap !== null);
+          echoRes.release();
 
-      const [r1, r2, r3, r4] = await Promise.all([
-        pipeCall1.promise,
-        pipeCall2.promise,
-        directCall3.promise,
-        directCall4.promise,
-      ]);
-      assert.equal(readRootStruct(r1.content).getFloat64(0), 4);
-      assert.equal(readRootStruct(r2.content).getFloat64(0), 7);
-      assert.equal(readRootStruct(r3.content).getFloat64(0), 10);
-      assert.equal(readRootStruct(r4.content).getFloat64(0), 13);
-      assert.deepEqual(seenOrder, [1, 2, 3, 4]);
-      r1.release();
-      r2.release();
-      r3.release();
-      r4.release();
-      echoedPipe.release();
-      resolvedCap.release();
-    }
+          const directCall3 = resolvedCap.call({ params: [3] });
+          const directCall4 = resolvedCap.call({ params: [4] });
 
-    {
-      const opCall = calc.call(IFACE_CALCULATOR, 2, (root) => {
-        initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint16(0, OP_ADD);
-      });
-      const addPipe = opCall.pipeline(0);
-      const firstEval = calc.call(IFACE_CALCULATOR, 0, (root) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        writeLiteral(initChildStruct(p, 0, EXPR_SIZE), 10);
-      });
-      const firstValPipe = firstEval.pipeline(0);
-      const secondEval = calc.call(IFACE_CALCULATOR, 0, (root, addCap) => {
-        const p = initStructAtPtr(root, new ObjectSize(0, 1));
-        const expr = initChildStruct(p, 0, EXPR_SIZE);
-        writeCallExpr(expr, addCap(addPipe), 2, (i, arg) => {
-          if (i === 0) writePreviousResult(arg, addCap(firstValPipe));
-          else writeLiteral(arg, 32);
-        });
-      });
-      const secondValPipe = secondEval.pipeline(0);
-      const readRes = await secondValPipe.call(IFACE_VALUE, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(readRes.content).getFloat64(0), 42);
-      readRes.release();
-      secondValPipe.release();
-      (await secondEval.promise).release();
-      firstValPipe.release();
-      (await firstEval.promise).release();
-      addPipe.release();
-      (await opCall.promise).release();
-    }
+          const [r1, r2, r3, r4] = await Promise.all([pipeCall1, pipeCall2, directCall3, directCall4]);
+          assert.equal(r1.results.getValue(), 4);
+          assert.equal(r2.results.getValue(), 7);
+          assert.equal(r3.results.getValue(), 10);
+          assert.equal(r4.results.getValue(), 13);
+          assert.deepEqual(seenOrder, [1, 2, 3, 4]);
+          r1.release();
+          r2.release();
+          r3.release();
+          r4.release();
+          echoedPipe.release();
+          resolvedCap.release();
+        }
 
-    {
-      const createRes = await boot.call(IFACE_RPC_INTEROP, 6, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      const capIdx = readInterfaceCapIndex(readRootStruct(createRes.content), 0);
-      assert.notEqual(capIdx, undefined);
-      const tracked = createRes.getCap(capIdx ?? 0);
-      assert.ok(tracked !== null);
-      createRes.release();
+        {
+          const opCall = calc.getOperator({ op: Calculator_Operator.ADD });
+          const addPipe = opCall.func();
+          const firstEval = calc.evaluate({ expression: { literal: 10 } });
+          const firstValPipe = firstEval.value();
+          const secondEval = calc.evaluate((p, addCap) => {
+            const call = p.initExpression().initCall();
+            call.setFunctionCapIndex(addCap(addPipe.client));
+            const args = call.initParams(2);
+            args.get(0).setPreviousResultCapIndex(addCap(firstValPipe.client));
+            args.get(1).setLiteral(32);
+          });
+          const secondValPipe = secondEval.value();
+          const readRes = await secondValPipe.read();
+          assert.equal(readRes.results.getValue(), 42);
+          readRes.release();
+          secondValPipe.release();
+          (await secondEval).release();
+          firstValPipe.release();
+          (await firstEval).release();
+          addPipe.release();
+          (await opCall).release();
+        }
 
-      const pingRes = await tracked.call(IFACE_TRACKED, 0, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(pingRes.content).getText(0), "pong");
-      pingRes.release();
+        {
+          const createRes = await boot.createTracked();
+          const tracked = createRes.results.getCapClient(createRes.getCap);
+          assert.ok(tracked !== null);
+          createRes.release();
 
-      const stats1 = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(stats1.content).getUint32(0), 1);
-      stats1.release();
+          const pingRes = await tracked.ping();
+          assert.equal(pingRes.results.getReply(), "pong");
+          pingRes.release();
 
-      tracked.release();
+          const stats1 = await boot.getStats();
+          assert.equal(stats1.results.getActiveTracked(), 1);
+          stats1.release();
 
-      const waitRelRes = await boot.call(IFACE_RPC_INTEROP, 7, (root) => {
-        initStructAtPtr(root, ObjectSize.fromWords(1, 0)).setUint32(0, 1);
-      }).promise;
-      assert.ok(readRootStruct(waitRelRes.content).getUint32(0) >= 1);
-      waitRelRes.release();
+          tracked.release();
 
-      const stats2 = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.equal(readRootStruct(stats2.content).getUint32(0), 0);
-      stats2.release();
-    }
+          const waitRelRes = await boot.waitForRelease({ targetCount: 1 });
+          assert.ok(waitRelRes.results.getReleased() >= 1);
+          waitRelRes.release();
 
-    {
-      const ac = new AbortController();
-      const holdCall = boot.call(
-        IFACE_RPC_INTEROP,
-        3,
-        (root) => {
-          initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "ts-cancel");
-        },
-        { signal: ac.signal },
-      );
-      const holdSettled = holdCall.promise.then(
-        () => "resolved",
-        () => "rejected",
-      );
+          const stats2 = await boot.getStats();
+          assert.equal(stats2.results.getActiveTracked(), 0);
+          stats2.release();
+        }
 
-      const waitHoldRes = await boot.call(IFACE_RPC_INTEROP, 4, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "ts-cancel");
-      }).promise;
-      assert.equal(readRootStruct(waitHoldRes.content).getBool(0), true);
-      waitHoldRes.release();
+        {
+          const ac = new AbortController();
+          const holdCall = boot.hold({ tag: "ts-cancel" }, { signal: ac.signal });
+          const holdSettled = holdCall.then(
+            () => "resolved",
+            () => "rejected",
+          );
 
-      ac.abort();
-      assert.equal(await holdSettled, "rejected");
+          const waitHoldRes = await boot.waitForHold({ tag: "ts-cancel" });
+          assert.equal(waitHoldRes.results.getStarted(), true);
+          waitHoldRes.release();
 
-      const waitCancelRes = await boot.call(IFACE_RPC_INTEROP, 5, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "ts-cancel");
-      }).promise;
-      assert.equal(readRootStruct(waitCancelRes.content).getBool(0), true);
-      waitCancelRes.release();
+          ac.abort();
+          assert.equal(await holdSettled, "rejected");
 
-      const statsRes = await boot.call(IFACE_RPC_INTEROP, 8, (root) => {
-        initStructAtPtr(root, new ObjectSize(0, 0));
-      }).promise;
-      assert.ok(readRootStruct(statsRes.content).getUint32(8) >= 1);
-      statsRes.release();
-    }
+          const waitCancelRes = await boot.waitForCanceledHold({ tag: "ts-cancel" });
+          assert.equal(waitCancelRes.results.getCanceled(), true);
+          waitCancelRes.release();
 
-    {
-      await assert.rejects(
-        () =>
-          boot.call(IFACE_RPC_INTEROP, 1, (root) => {
-            initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "boom-from-cpp");
-          }).promise,
-        (err: unknown) => {
-          assert.ok(err instanceof RpcExceptionError);
-          assert.equal(err.rpcType, RpcExceptionType.FAILED);
-          assert.match(err.message, /boom-from-cpp/u);
-          return true;
-        },
-      );
+          const statsRes = await boot.getStats();
+          assert.ok(statsRes.results.getCanceledHolds() >= 1);
+          statsRes.release();
+        }
 
-      await assert.rejects(
-        () =>
-          boot.call(IFACE_RPC_INTEROP, 2, (root) => {
-            initStructAtPtr(root, new ObjectSize(0, 0));
-          }).promise,
-        (err: unknown) => {
-          assert.ok(err instanceof RpcExceptionError);
-          assert.equal(err.rpcType, RpcExceptionType.UNIMPLEMENTED);
-          return true;
-        },
-      );
-    }
+        {
+          await assert.rejects(
+            () => boot.fail({ message: "boom-from-cpp" }),
+            (err: unknown) => {
+              assert.ok(err instanceof RpcExceptionError);
+              assert.equal(err.rpcType, RpcExceptionType.FAILED);
+              assert.match(err.message, /boom-from-cpp/u);
+              return true;
+            },
+          );
+
+          await assert.rejects(
+            () => boot.unimplementedOp(),
+            (err: unknown) => {
+              assert.ok(err instanceof RpcExceptionError);
+              assert.equal(err.rpcType, RpcExceptionType.UNIMPLEMENTED);
+              return true;
+            },
+          );
+        }
 
         calc.release();
         boot.release();
