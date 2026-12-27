@@ -426,8 +426,6 @@ private:
 struct HoldEntry {
   bool started = false;
   bool canceled = false;
-  bool completed = false;
-  kj::Maybe<kj::Own<kj::PromiseFulfiller<bool>>> holdFulfiller;
   std::vector<kj::Own<kj::PromiseFulfiller<bool>>> startWaiters;
   std::vector<kj::Own<kj::PromiseFulfiller<bool>>> cancelWaiters;
 };
@@ -459,14 +457,10 @@ public:
     }
     entry.startWaiters.clear();
 
-    auto paf = kj::newPromiseAndFulfiller<bool>();
-    entry.holdFulfiller = kj::mv(paf.fulfiller);
-
     auto guard = kj::defer([this, tag]() {
       auto it = holds.find(tag);
-      if (it != holds.end() && !it->second.completed) {
+      if (it != holds.end() && !it->second.canceled) {
         it->second.canceled = true;
-        it->second.holdFulfiller = nullptr;
         ++stats->canceledHolds;
         for (auto& w : it->second.cancelWaiters) {
           w->fulfill(true);
@@ -475,14 +469,7 @@ public:
       }
     });
 
-    return paf.promise.then([context, this, tag](bool released) mutable {
-      auto it = holds.find(tag);
-      if (it != holds.end()) {
-        it->second.completed = true;
-        it->second.holdFulfiller = nullptr;
-      }
-      context.getResults().setReleased(released);
-    }).attach(kj::mv(guard));
+    return kj::Promise<void>(kj::NEVER_DONE).attach(kj::mv(guard));
   }
 
   kj::Promise<void> waitForHold(WaitForHoldContext context) override {
@@ -497,22 +484,6 @@ public:
     return paf.promise.then([context](bool started) mutable {
       context.getResults().setStarted(started);
     });
-  }
-
-  kj::Promise<void> releaseHold(ReleaseHoldContext context) override {
-    std::string tag = context.getParams().getTag().cStr();
-    auto it = holds.find(tag);
-    if (it != holds.end()) {
-      KJ_IF_MAYBE(f, it->second.holdFulfiller) {
-        it->second.completed = true;
-        (*f)->fulfill(true);
-        it->second.holdFulfiller = nullptr;
-        context.getResults().setOk(true);
-        return kj::READY_NOW;
-      }
-    }
-    context.getResults().setOk(false);
-    return kj::READY_NOW;
   }
 
   kj::Promise<void> waitForCanceledHold(WaitForCanceledHoldContext context) override {
@@ -567,12 +538,7 @@ private:
 
 class TriplePlusOneImpl final : public Calculator::Function::Server {
 public:
-  explicit TriplePlusOneImpl(uint32_t& callCount, bool& released)
-      : callCount(callCount), released(released) {}
-
-  ~TriplePlusOneImpl() noexcept {
-    released = true;
-  }
+  explicit TriplePlusOneImpl(uint32_t& callCount) : callCount(callCount) {}
 
   kj::Promise<void> call(CallContext context) override {
     auto params = context.getParams().getParams();
@@ -584,7 +550,6 @@ public:
 
 private:
   uint32_t& callCount;
-  bool& released;
 };
 
 class OrderRecordingFuncImpl final : public Calculator::Function::Server {
@@ -702,10 +667,9 @@ void runClientSuite(RpcInterop::Client interop, kj::WaitScope& waitScope) {
 
   {
     uint32_t callbackCalls = 0;
-    bool callbackReleased = false;
     {
       auto calc = interop.calculatorRequest().send().getCalc();
-      Calculator::Function::Client cppFunc = kj::heap<TriplePlusOneImpl>(callbackCalls, callbackReleased);
+      Calculator::Function::Client cppFunc = kj::heap<TriplePlusOneImpl>(callbackCalls);
 
       auto evalReq = calc.evaluateRequest();
       auto call = evalReq.getExpression().initCall();

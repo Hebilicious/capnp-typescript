@@ -1277,21 +1277,6 @@ export class RpcConnection {
     });
   }
 
-  /** @internal */
-  _cloneImportClientRef(importId: number): RpcClientRef | undefined {
-    const entry = this.imports.get(importId);
-    if (entry === undefined) return undefined;
-    entry.localRefs += 1;
-    return this.createImportClientRef(importId);
-  }
-
-  /** @internal */
-  _clonePromisedClientRef(questionId: number, transform: readonly number[]): RpcClientRef | undefined {
-    const question = this.questions.get(questionId);
-    if (question === undefined) return undefined;
-    return this.createPromisedClientRef(question, transform);
-  }
-
   private createAnswerEntry(id: number): AnswerEntry {
     return {
       id,
@@ -1320,8 +1305,10 @@ export class RpcConnection {
     if (meta === undefined) return cap;
     if (meta.kind === "local") return meta.cap;
     if (meta.kind === "import" && meta.connection === this) {
-      const cloned = this._cloneImportClientRef(meta.importId);
-      if (cloned !== undefined) {
+      const entry = this.imports.get(meta.importId);
+      if (entry !== undefined) {
+        entry.localRefs += 1;
+        const cloned = this.createImportClientRef(meta.importId);
         answer.retainedResultRefs.push(cloned);
         return cloned;
       }
@@ -1332,8 +1319,9 @@ export class RpcConnection {
       if (resolved !== undefined && resolved !== null) {
         return this.retainExportedCap(resolved, answer);
       }
-      const cloned = this._clonePromisedClientRef(meta.questionId, meta.transform);
-      if (cloned !== undefined) {
+      const question = this.questions.get(meta.questionId);
+      if (question !== undefined) {
+        const cloned = this.createPromisedClientRef(question, meta.transform);
         answer.retainedResultRefs.push(cloned);
         return cloned;
       }
