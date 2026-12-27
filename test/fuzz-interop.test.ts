@@ -1,32 +1,46 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
+import * as fc from "fast-check";
 
-import { compileCodeGeneratorRequest } from "../src/compiler.ts";
+import {
+  PackedStreamFrameDecoder,
+  StreamFrameDecoder,
+  packCapnpFrame,
+  unpackCapnpFrame,
+} from "../src/framing.ts";
 import {
   CapnpWireError,
   ElementSize,
   Message,
   ObjectSize,
   canonicalizeFlat,
+  canonicalizeFrame,
 } from "../src/wire.ts";
+import {
+  CorpusMessage,
+  CorpusMessage_outerGroup_innerUnion_Which,
+  CorpusMessage_topChoice_Which,
+  DefaultsAll,
+  DefaultsAll_unionWithDefault_Which,
+  DeepTree_branch_Which,
+  EvolveNew,
+  EvolveOld,
+  TestEnum,
+} from "./generated/spec-corpus.capnp.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const schemaPath = path.join(repoRoot, "testdata/spec-corpus.capnp");
-const srcWirePath = path.join(repoRoot, "src/wire.ts");
-const srcFramingPath = path.join(repoRoot, "src/framing.ts");
-const srcRpcTypesPath = path.join(repoRoot, "src/rpc-types.ts");
-const fastCheckEntry = import.meta.resolve("fast-check");
 
-let sharedWorkDir = "";
-
-function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
+function capnpConvert(
+  fromTo: string,
+  input: Uint8Array | string,
+  typeName?: string,
+  extraArgs: readonly string[] = [],
+): Uint8Array {
   const args = ["convert", ...extraArgs, fromTo];
-  if (typeName !== undefined) {
-    args.push(schemaPath, typeName);
-  }
+  if (typeName !== undefined) args.push(schemaPath, typeName);
   const buf = execFileSync("capnp", args, {
     cwd: repoRoot,
     input: typeof input === "string" ? input : Buffer.from(input),
@@ -34,50 +48,15 @@ function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: str
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-before(() => {
-  const tmpRoot = path.join(repoRoot, ".tmp");
-  mkdirSync(tmpRoot, { recursive: true });
-  sharedWorkDir = mkdtempSync(path.join(tmpRoot, "spec-corpus-"));
-  const cgrBuf = execFileSync("capnp", ["compile", "-o-", "testdata/spec-corpus.capnp"], {
+function capnpDecode(typeName: string, bytes: Uint8Array, extraArgs: readonly string[] = []): string {
+  return execFileSync("capnp", ["decode", ...extraArgs, schemaPath, typeName], {
     cwd: repoRoot,
+    input: Buffer.from(bytes),
+    encoding: "utf-8",
   });
-  const cgr = new Uint8Array(cgrBuf.buffer, cgrBuf.byteOffset, cgrBuf.byteLength);
-  const files = compileCodeGeneratorRequest(cgr, {
-    runtimeImport: srcWirePath,
-    rpcTypesImport: srcRpcTypesPath,
-    importExtension: ".ts",
-  });
-  for (const file of files) {
-    const target = path.join(sharedWorkDir, file.outputFilename);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, file.content, "utf-8");
-  }
-  writeFileSync(
-    path.join(sharedWorkDir, "package.json"),
-    JSON.stringify({ name: "capnp-ts-spec-corpus-runner", private: true, type: "module" }, null, 2),
-  );
-  writeFileSync(
-    path.join(sharedWorkDir, "cpp-helpers.ts"),
-    `
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { canonicalizeFlat, canonicalizeFrame } from ${JSON.stringify(srcWirePath)};
-import { PackedStreamFrameDecoder, StreamFrameDecoder, packCapnpFrame, unpackCapnpFrame } from ${JSON.stringify(srcFramingPath)};
-
-export const schemaPath = ${JSON.stringify(schemaPath)};
-
-export function capnpConvert(fromTo: string, input: Uint8Array | string, typeName?: string, extraArgs: readonly string[] = []): Uint8Array {
-  const args = ["convert", ...extraArgs, fromTo];
-  if (typeName !== undefined) args.push(schemaPath, typeName);
-  const buf = execFileSync("capnp", args, { input: typeof input === "string" ? input : Buffer.from(input) });
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-export function capnpDecode(typeName: string, bytes: Uint8Array): string {
-  return execFileSync("capnp", ["decode", schemaPath, typeName], { input: Buffer.from(bytes), encoding: "utf-8" });
-}
-
-export function assertParityWithCpp(
+function assertParityWithCpp(
   typeName: string,
   frame: Uint8Array,
   checkTextRoundTrip = true,
@@ -86,8 +65,8 @@ export function assertParityWithCpp(
   const tsCanonFrame = canonicalizeFrame(frame);
   const tsCanonFlat = canonicalizeFlat(frame);
   const cppCanonFlat = capnpConvert("binary:canonical", frame);
-  assert.deepEqual(tsCanonFlat, cppCanonFlat, \`canonicalizeFlat mismatch for \${typeName}\`);
-  assert.deepEqual(tsCanonFrame.subarray(8), cppCanonFlat, \`canonicalizeFrame payload mismatch for \${typeName}\`);
+  assert.deepEqual(tsCanonFlat, cppCanonFlat, `canonicalizeFlat mismatch for ${typeName}`);
+  assert.deepEqual(tsCanonFrame.subarray(8), cppCanonFlat, `canonicalizeFrame payload mismatch for ${typeName}`);
 
   if (chunkStep !== undefined) {
     const unpackedDec = new StreamFrameDecoder();
@@ -100,12 +79,12 @@ export function assertParityWithCpp(
   }
 
   const tsPacked = packCapnpFrame(frame);
-  assert.deepEqual(unpackCapnpFrame(tsPacked), frame, \`TS unpack of TS packed failed for \${typeName}\`);
+  assert.deepEqual(unpackCapnpFrame(tsPacked), frame, `TS unpack of TS packed failed for ${typeName}`);
   const cppUnpackedFromTs = capnpConvert("packed:binary", tsPacked);
-  assert.deepEqual(canonicalizeFlat(cppUnpackedFromTs), cppCanonFlat, \`C++ unpack of TS packed canonical mismatch for \${typeName}\`);
+  assert.deepEqual(canonicalizeFlat(cppUnpackedFromTs), cppCanonFlat, `C++ unpack of TS packed canonical mismatch for ${typeName}`);
   const cppPacked = capnpConvert("binary:packed", frame);
   const tsUnpackedFromCpp = unpackCapnpFrame(cppPacked);
-  assert.deepEqual(canonicalizeFlat(tsUnpackedFromCpp), cppCanonFlat, \`TS unpack of C++ packed canonical mismatch for \${typeName}\`);
+  assert.deepEqual(canonicalizeFlat(tsUnpackedFromCpp), cppCanonFlat, `TS unpack of C++ packed canonical mismatch for ${typeName}`);
 
   if (chunkStep !== undefined) {
     const packedDec = new PackedStreamFrameDecoder();
@@ -118,30 +97,66 @@ export function assertParityWithCpp(
   }
 
   const cppText = capnpDecode(typeName, frame);
-  const textFromTsPacked = execFileSync("capnp", ["decode", "--packed", schemaPath, typeName], {
-    input: Buffer.from(tsPacked),
-    encoding: "utf-8",
-  });
-  assert.equal(textFromTsPacked, cppText, \`C++ decode --packed mismatch for \${typeName}\`);
+  const textFromTsPacked = capnpDecode(typeName, tsPacked, ["--packed"]);
+  assert.equal(textFromTsPacked, cppText, `C++ decode --packed mismatch for ${typeName}`);
 
   if (!checkTextRoundTrip) {
     return { cppUnpacked: cppUnpackedFromTs, cppCanonFlat, cppText };
   }
 
   const cppReencoded = capnpConvert("text:binary", cppText, typeName);
-  assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat, \`re-encoded canonical mismatch for \${typeName}\`);
+  assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat, `re-encoded canonical mismatch for ${typeName}`);
   return { cppUnpacked: cppReencoded, cppCanonFlat, cppText };
 }
-`,
-    "utf-8",
-  );
-});
 
-after(() => {
-  if (sharedWorkDir !== "") {
-    rmSync(sharedWorkDir, { recursive: true, force: true });
+function asRecord(val: unknown): Readonly<Record<string, unknown>> {
+  if (typeof val !== "object" || val === null || Array.isArray(val)) {
+    throw new Error(`Expected JSON object, got ${typeof val}`);
   }
-});
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val)) out[k] = v;
+  return out;
+}
+
+function asArray(val: unknown): readonly unknown[] {
+  if (!Array.isArray(val)) throw new Error(`Expected JSON array, got ${typeof val}`);
+  return val;
+}
+
+function assertJsonFloat(actual: unknown, expected: number, isF32: boolean): void {
+  if (expected === Number.POSITIVE_INFINITY) {
+    assert.equal(actual, "Infinity");
+  } else if (expected === Number.NEGATIVE_INFINITY) {
+    assert.equal(actual, "-Infinity");
+  } else {
+    assert.equal(typeof actual, "number");
+    if (typeof actual === "number") {
+      const actualVal = isF32 ? Math.fround(actual) : actual;
+      const expectedVal = isF32 ? Math.fround(expected) : expected;
+      assert.ok(Object.is(actualVal, expectedVal), `float mismatch: ${actualVal} vs ${expectedVal}`);
+    }
+  }
+}
+
+interface SubSample {
+  readonly id: bigint;
+  readonly tag: string;
+  readonly flag: boolean;
+  readonly raw: Uint8Array;
+  readonly nestedCount: number;
+  readonly nestedNote: string;
+}
+
+function assertJsonSub(rawObj: unknown, exp: SubSample): void {
+  const obj = asRecord(rawObj);
+  assert.equal(obj.id, exp.id.toString());
+  assert.equal(obj.tag, exp.tag);
+  assert.equal(obj.flag, exp.flag);
+  assert.deepEqual(obj.raw, Array.from(exp.raw));
+  const nested = asRecord(obj.nested);
+  assert.equal(nested.count, exp.nestedCount);
+  assert.equal(nested.note, exp.nestedNote);
+}
 
 test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL rejection", () => {
   const validStrings = [
@@ -156,14 +171,9 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
     const s = msg.initRootStruct(ObjectSize.fromWords(0, 1));
     s.setText(0, text);
     const frame = msg.toBytes();
-    const decoded = Message.fromBytes(frame).getRootStruct().getText(0);
-    assert.equal(decoded, text);
+    assert.equal(Message.fromBytes(frame).getRootStruct().getText(0), text);
     assert.deepEqual(canonicalizeFlat(frame), capnpConvert("binary:canonical", frame));
-    const cppDecoded = execFileSync("capnp", ["decode", schemaPath, "PtrOnlyStruct"], {
-      cwd: repoRoot,
-      input: Buffer.from(frame),
-      encoding: "utf-8",
-    });
+    const cppDecoded = capnpDecode("PtrOnlyStruct", frame);
     const cppReencoded = capnpConvert("text:binary", cppDecoded, "PtrOnlyStruct");
     assert.equal(Message.fromBytes(cppReencoded).getRootStruct().getText(0), text);
   }
@@ -189,32 +199,7 @@ test("UTF-8 edge cases: BOM, multi-byte BMP, astral surrogates, and embedded NUL
   );
 });
 
-test("spec-corpus.capnp edge-case corpus: boundaries, XOR defaults, deep trees, groups/unions, lists, multi-segment far/double-far, evolution, and canonicalization", () => {
-  const runnerPath = path.join(sharedWorkDir, "corpus-runner.ts");
-  writeFileSync(
-    runnerPath,
-    `
-import assert from "node:assert/strict";
-import { Message, canonicalizeFlat } from ${JSON.stringify(srcWirePath)};
-import { PackedStreamFrameDecoder, packCapnpFrame } from ${JSON.stringify(srcFramingPath)};
-import { assertParityWithCpp as assertParity, capnpConvert } from "./cpp-helpers.ts";
-import {
-  CorpusMessage,
-  CorpusMessage_outerGroup_innerUnion_Which,
-  CorpusMessage_topChoice_Which,
-  DefaultsAll,
-  DefaultsAll_unionWithDefault_Which,
-  DeepTree_branch_Which,
-  EvolveNew,
-  EvolveOld,
-  TestEnum,
-} from "./testdata/spec-corpus.capnp.ts";
-
-function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRoundTrip = true): Uint8Array {
-  return assertParity(typeName, frame, checkTextRoundTrip).cppUnpacked;
-}
-
-{
+test("spec-corpus.capnp: non-zero XOR defaults and zeroing overrides match C++ capnp", () => {
   const m = new Message();
   const d = m.initRoot(DefaultsAll);
   assert.equal(d.getBoolField(), true);
@@ -263,8 +248,8 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   d2.setDataField(new Uint8Array(0));
   d2.getUnionWithDefault().initGrouped().setGx(0);
   d2.getUnionWithDefault().getGrouped().setGy(false);
-  const cpp2 = assertParityWithCpp("DefaultsAll", m2.toBytes());
-  const readBack = Message.fromBytes(cpp2).getRoot(DefaultsAll);
+  const { cppUnpacked } = assertParityWithCpp("DefaultsAll", m2.toBytes());
+  const readBack = Message.fromBytes(cppUnpacked).getRoot(DefaultsAll);
   assert.equal(readBack.getBoolField(), false);
   assert.equal(readBack.getInt64Field(), 0n);
   assert.equal(readBack.getUint64Field(), 0n);
@@ -273,9 +258,9 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   assert.equal(readBack.getUnionWithDefault().which(), DefaultsAll_unionWithDefault_Which.GROUPED);
   assert.equal(readBack.getUnionWithDefault().getGrouped().getGx(), 0);
   assert.equal(readBack.getUnionWithDefault().getGrouped().getGy(), false);
-}
+});
 
-{
+test("spec-corpus.capnp: primitive boundaries, floats, deep trees, groups/unions, lists, and multi-segment far pointers", () => {
   const float32Subnormal = Math.fround(1.401298464324817e-45);
   const float64Subnormal = 5e-324;
   for (const maxSegmentBytes of [undefined, 16, 24]) {
@@ -315,7 +300,7 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     f64List.set(5, -Number.MAX_VALUE);
 
     const bl = c.initBoolList(130);
-    for (let i = 0; i < 130; i++) bl.set(i, (i % 3 === 0) || (i === 129));
+    for (let i = 0; i < 130; i++) bl.set(i, i % 3 === 0 || i === 129);
     c.initVoidList(7);
     c.initEmptyList(5);
 
@@ -368,8 +353,8 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     if (maxSegmentBytes !== undefined) {
       assert.ok(Message.fromBytes(frame).segmentCount > 2, "expected multi-segment message with far pointers");
     }
-    const cppRe = assertParityWithCpp("CorpusMessage", frame, false);
-    const back = Message.fromBytes(cppRe).getRoot(CorpusMessage);
+    const { cppUnpacked } = assertParityWithCpp("CorpusMessage", frame, false);
+    const back = Message.fromBytes(cppUnpacked).getRoot(CorpusMessage);
     assert.equal(back.getI8(), -128);
     assert.equal(back.getU8(), 255);
     assert.equal(back.getI16(), -32768);
@@ -403,9 +388,9 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   const nanBack = Message.fromBytes(nanFrame).getRoot(CorpusMessage);
   assert.equal(Number.isNaN(nanBack.getF32()), true);
   assert.equal(Number.isNaN(nanBack.getF64()), true);
-}
+});
 
-{
+test("spec-corpus.capnp: C++ --segment-size=2 double-far pointers and schema evolution", () => {
   const cppMultiSeg = capnpConvert(
     "text:binary",
     '(i64 = 9223372036854775807, textVal = "from-cpp-multiseg-far-and-double-far-pointer-stress", textList = ["a", "bb", "ccc", "dddd", "eeeee"], nestedIntList = [[], [1, -2, 3], [100000, -100000]], subList = [(id = 10, tag = "s1"), (id = 20, tag = "s2", flag = false)], boolList = [true, false, true, false, true, true, true, false, true])',
@@ -413,7 +398,7 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     ["--segment-size=2"],
   );
   const parsed = Message.fromBytes(cppMultiSeg);
-  assert.ok(parsed.segmentCount > 4, \`expected >4 segments from --segment-size=2, got \${parsed.segmentCount}\`);
+  assert.ok(parsed.segmentCount > 4, `expected >4 segments from --segment-size=2, got ${parsed.segmentCount}`);
   const root = parsed.getRoot(CorpusMessage);
   assert.equal(root.getI64(), 9223372036854775807n);
   assert.equal(root.getTextVal(), "from-cpp-multiseg-far-and-double-far-pointer-stress");
@@ -438,9 +423,7 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   }
   assert.equal(out2.length, 1);
   assert.deepEqual(canonicalizeFlat(out2[0] ?? new Uint8Array(0)), capnpConvert("binary:canonical", cppMultiSeg));
-}
 
-{
   const v1Msg = new Message();
   const v1 = v1Msg.initRoot(EvolveOld);
   v1.setA(777);
@@ -480,7 +463,11 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
   v2Items.get(0).setExtraText("item0");
   v2Items.get(1).setVal(-66);
   const v2Bytes = v2Msg.toBytes();
-  const cppV2Bytes = capnpConvert("text:binary", '(a = 888, text = "hello-v2", b = 424242, flag = false, extra = "new-field", items = [(val = 55, extraNum = 100, extraText = "item0"), (val = -66)])', "EvolveNew");
+  const cppV2Bytes = capnpConvert(
+    "text:binary",
+    '(a = 888, text = "hello-v2", b = 424242, flag = false, extra = "new-field", items = [(val = 55, extraNum = 100, extraText = "item0"), (val = -66)])',
+    "EvolveNew",
+  );
 
   for (const bytes of [v2Bytes, cppV2Bytes]) {
     const asV1 = Message.fromBytes(bytes).getRoot(EvolveOld);
@@ -490,348 +477,286 @@ function assertParityWithCpp(typeName: string, frame: Uint8Array, checkTextRound
     assert.equal(asV1.getItems().get(0).getVal(), 55);
     assert.equal(asV1.getItems().get(1).getVal(), -66);
   }
-}
-`,
-      "utf-8",
-    );
-
-    execFileSync("node", [runnerPath], { cwd: sharedWorkDir, stdio: "inherit" });
 });
 
-test("fast-check differential fuzzer: randomized compiled CorpusMessage parity against C++ capnp (unpacked, packed, canonical, multi-segment, streaming)", () => {
-  const runnerPath = path.join(sharedWorkDir, "fuzz-runner.ts");
-  writeFileSync(
-    runnerPath,
-    `
-import assert from "node:assert/strict";
-import * as fc from ${JSON.stringify(fastCheckEntry)};
-import { Message, canonicalizeFlat } from ${JSON.stringify(srcWirePath)};
-import { assertParityWithCpp, capnpConvert } from "./cpp-helpers.ts";
-import { CorpusMessage, TestEnum } from "./testdata/spec-corpus.capnp.ts";
+test("fast-check differential fuzzer: randomized compiled CorpusMessage parity against C++ capnp", async () => {
+  const safeTextArb = fc.string({ minLength: 0, maxLength: 32 }).map((s) => s.replaceAll("\0", ""));
+  const dataArb = fc.uint8Array({ minLength: 0, maxLength: 40 });
+  const enumArb = fc.constantFrom(TestEnum.FOO, TestEnum.BAR, TestEnum.BAZ, TestEnum.QUX, TestEnum.CORGE);
+  const f32Arb = fc.oneof(
+    fc.constant(0),
+    fc.constant(-0),
+    fc.constant(Number.POSITIVE_INFINITY),
+    fc.constant(Number.NEGATIVE_INFINITY),
+    fc.float({ noNaN: true }),
+  );
+  const f64Arb = fc.oneof(
+    fc.constant(0),
+    fc.constant(-0),
+    fc.constant(Number.POSITIVE_INFINITY),
+    fc.constant(Number.NEGATIVE_INFINITY),
+    fc.double({ noNaN: true }),
+  );
+  const subArb: fc.Arbitrary<SubSample> = fc.record({
+    id: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
+    tag: safeTextArb,
+    flag: fc.boolean(),
+    raw: dataArb,
+    nestedCount: fc.integer({ min: 0, max: 65535 }),
+    nestedNote: safeTextArb,
+  });
 
-const safeTextArb = fc.string({ minLength: 0, maxLength: 32 }).map((s) => s.replaceAll("\\0", ""));
-const dataArb = fc.uint8Array({ minLength: 0, maxLength: 40 });
-const enumArb = fc.constantFrom(TestEnum.FOO, TestEnum.BAR, TestEnum.BAZ, TestEnum.QUX, TestEnum.CORGE);
-const f32Arb = fc.oneof(
-  fc.constant(0),
-  fc.constant(-0),
-  fc.constant(Number.POSITIVE_INFINITY),
-  fc.constant(Number.NEGATIVE_INFINITY),
-  fc.float({ noNaN: true }),
-);
-const f64Arb = fc.oneof(
-  fc.constant(0),
-  fc.constant(-0),
-  fc.constant(Number.POSITIVE_INFINITY),
-  fc.constant(Number.NEGATIVE_INFINITY),
-  fc.double({ noNaN: true }),
-);
+  const corpusArb = fc.record({
+    maxSegmentBytes: fc.constantFrom(undefined, 8, 16, 32, 64),
+    chunkStep: fc.integer({ min: 1, max: 19 }),
+    bFalse: fc.boolean(),
+    bTrue: fc.boolean(),
+    i8: fc.integer({ min: -128, max: 127 }),
+    u8: fc.integer({ min: 0, max: 255 }),
+    i16: fc.integer({ min: -32768, max: 32767 }),
+    u16: fc.integer({ min: 0, max: 65535 }),
+    i32: fc.integer({ min: -2147483648, max: 2147483647 }),
+    u32: fc.integer({ min: 0, max: 4294967295 }),
+    i64: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
+    u64: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
+    f32: f32Arb,
+    f64: f64Arb,
+    enumVal: enumArb,
+    textVal: safeTextArb,
+    dataVal: dataArb,
+    sub: subArb,
+    gFlag: fc.boolean(),
+    innerUnionKind: fc.constantFrom("emptyArm", "intArm", "textArm", "deepGroup"),
+    innerInt: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
+    innerText: safeTextArb,
+    deepCode: fc.integer({ min: 0, max: 4294967295 }),
+    deepPayload: dataArb,
+    topChoiceKind: fc.constantFrom("none", "num", "subArm", "groupArm"),
+    topNum: f64Arb,
+    topSub: subArb,
+    topGroupA: fc.integer({ min: -128, max: 127 }),
+    topGroupB: safeTextArb,
+    topGroupC: fc.boolean(),
+    voidLen: fc.integer({ min: 0, max: 16 }),
+    boolList: fc.array(fc.boolean(), { minLength: 0, maxLength: 75 }),
+    int8List: fc.array(fc.integer({ min: -128, max: 127 }), { minLength: 0, maxLength: 16 }),
+    uint16List: fc.array(fc.integer({ min: 0, max: 65535 }), { minLength: 0, maxLength: 12 }),
+    int32List: fc.array(fc.integer({ min: -2147483648, max: 2147483647 }), { minLength: 0, maxLength: 12 }),
+    int64List: fc.array(fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }), { minLength: 0, maxLength: 8 }),
+    textList: fc.array(safeTextArb, { minLength: 0, maxLength: 6 }),
+    dataList: fc.array(dataArb, { minLength: 0, maxLength: 5 }),
+    nestedIntList: fc.array(fc.array(fc.integer({ min: -100000, max: 100000 }), { minLength: 0, maxLength: 5 }), { minLength: 0, maxLength: 4 }),
+    subList: fc.array(subArb, { minLength: 0, maxLength: 4 }),
+    emptyLen: fc.integer({ min: 0, max: 6 }),
+    bitStructList: fc.array(fc.boolean(), { minLength: 0, maxLength: 17 }),
+    byteStructList: fc.array(fc.integer({ min: -128, max: 127 }), { minLength: 0, maxLength: 8 }),
+    twoByteStructList: fc.array(fc.integer({ min: 0, max: 65535 }), { minLength: 0, maxLength: 6 }),
+    fourByteStructList: fc.array(fc.integer({ min: -2147483648, max: 2147483647 }), { minLength: 0, maxLength: 5 }),
+    eightByteStructList: fc.array(fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), { minLength: 0, maxLength: 4 }),
+    ptrStructList: fc.array(safeTextArb, { minLength: 0, maxLength: 4 }),
+  });
 
-const subArb = fc.record({
-  id: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
-  tag: safeTextArb,
-  flag: fc.boolean(),
-  raw: dataArb,
-  nestedCount: fc.integer({ min: 0, max: 65535 }),
-  nestedNote: safeTextArb,
-});
+  const enumNames = ["foo", "bar", "baz", "qux", "corge"] as const;
 
-const corpusArb = fc.record({
-  maxSegmentBytes: fc.constantFrom(undefined, 8, 16, 32, 64),
-  chunkStep: fc.integer({ min: 1, max: 19 }),
-  bFalse: fc.boolean(),
-  bTrue: fc.boolean(),
-  i8: fc.integer({ min: -128, max: 127 }),
-  u8: fc.integer({ min: 0, max: 255 }),
-  i16: fc.integer({ min: -32768, max: 32767 }),
-  u16: fc.integer({ min: 0, max: 65535 }),
-  i32: fc.integer({ min: -2147483648, max: 2147483647 }),
-  u32: fc.integer({ min: 0, max: 4294967295 }),
-  i64: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
-  u64: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
-  f32: f32Arb,
-  f64: f64Arb,
-  enumVal: enumArb,
-  textVal: safeTextArb,
-  dataVal: dataArb,
-  sub: subArb,
-  gFlag: fc.boolean(),
-  innerUnionKind: fc.constantFrom("emptyArm", "intArm", "textArm", "deepGroup"),
-  innerInt: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
-  innerText: safeTextArb,
-  deepCode: fc.integer({ min: 0, max: 4294967295 }),
-  deepPayload: dataArb,
-  topChoiceKind: fc.constantFrom("none", "num", "subArm", "groupArm"),
-  topNum: f64Arb,
-  topSub: subArb,
-  topGroupA: fc.integer({ min: -128, max: 127 }),
-  topGroupB: safeTextArb,
-  topGroupC: fc.boolean(),
-  voidLen: fc.integer({ min: 0, max: 16 }),
-  boolList: fc.array(fc.boolean(), { minLength: 0, maxLength: 75 }),
-  int8List: fc.array(fc.integer({ min: -128, max: 127 }), { minLength: 0, maxLength: 16 }),
-  uint16List: fc.array(fc.integer({ min: 0, max: 65535 }), { minLength: 0, maxLength: 12 }),
-  int32List: fc.array(fc.integer({ min: -2147483648, max: 2147483647 }), { minLength: 0, maxLength: 12 }),
-  int64List: fc.array(fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }), { minLength: 0, maxLength: 8 }),
-  textList: fc.array(safeTextArb, { minLength: 0, maxLength: 6 }),
-  dataList: fc.array(dataArb, { minLength: 0, maxLength: 5 }),
-  nestedIntList: fc.array(fc.array(fc.integer({ min: -100000, max: 100000 }), { minLength: 0, maxLength: 5 }), { minLength: 0, maxLength: 4 }),
-  subList: fc.array(subArb, { minLength: 0, maxLength: 4 }),
-  emptyLen: fc.integer({ min: 0, max: 6 }),
-  bitStructList: fc.array(fc.boolean(), { minLength: 0, maxLength: 17 }),
-  byteStructList: fc.array(fc.integer({ min: -128, max: 127 }), { minLength: 0, maxLength: 8 }),
-  twoByteStructList: fc.array(fc.integer({ min: 0, max: 65535 }), { minLength: 0, maxLength: 6 }),
-  fourByteStructList: fc.array(fc.integer({ min: -2147483648, max: 2147483647 }), { minLength: 0, maxLength: 5 }),
-  eightByteStructList: fc.array(fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), { minLength: 0, maxLength: 4 }),
-  ptrStructList: fc.array(safeTextArb, { minLength: 0, maxLength: 4 }),
-});
+  await fc.assert(
+    fc.property(corpusArb, (sample) => {
+      const msg = new Message(
+        undefined,
+        sample.maxSegmentBytes === undefined ? undefined : { maxSegmentBytes: sample.maxSegmentBytes },
+      );
+      const root = msg.initRoot(CorpusMessage);
+      root.setBFalse(sample.bFalse);
+      root.setBTrue(sample.bTrue);
+      root.setI8(sample.i8);
+      root.setU8(sample.u8);
+      root.setI16(sample.i16);
+      root.setU16(sample.u16);
+      root.setI32(sample.i32);
+      root.setU32(sample.u32);
+      root.setI64(sample.i64);
+      root.setU64(sample.u64);
+      root.setF32(sample.f32);
+      root.setF64(sample.f64);
+      root.setEnumVal(sample.enumVal);
+      root.setTextVal(sample.textVal);
+      root.setDataVal(sample.dataVal);
 
-await fc.assert(
-  fc.property(corpusArb, (sample) => {
-    const msg = new Message(
-      undefined,
-      sample.maxSegmentBytes === undefined ? undefined : { maxSegmentBytes: sample.maxSegmentBytes },
-    );
-    const root = msg.initRoot(CorpusMessage);
-    root.setBFalse(sample.bFalse);
-    root.setBTrue(sample.bTrue);
-    root.setI8(sample.i8);
-    root.setU8(sample.u8);
-    root.setI16(sample.i16);
-    root.setU16(sample.u16);
-    root.setI32(sample.i32);
-    root.setU32(sample.u32);
-    root.setI64(sample.i64);
-    root.setU64(sample.u64);
-    root.setF32(sample.f32);
-    root.setF64(sample.f64);
-    root.setEnumVal(sample.enumVal);
-    root.setTextVal(sample.textVal);
-    root.setDataVal(sample.dataVal);
+      const sub = root.initSub();
+      sub.setId(sample.sub.id);
+      sub.setTag(sample.sub.tag);
+      sub.setFlag(sample.sub.flag);
+      sub.setRaw(sample.sub.raw);
+      sub.getNested().setCount(sample.sub.nestedCount);
+      sub.getNested().setNote(sample.sub.nestedNote);
 
-    const sub = root.initSub();
-    sub.setId(sample.sub.id);
-    sub.setTag(sample.sub.tag);
-    sub.setFlag(sample.sub.flag);
-    sub.setRaw(sample.sub.raw);
-    sub.getNested().setCount(sample.sub.nestedCount);
-    sub.getNested().setNote(sample.sub.nestedNote);
-
-    root.getOuterGroup().setGFlag(sample.gFlag);
-    const iu = root.getOuterGroup().getInnerUnion();
-    if (sample.innerUnionKind === "emptyArm") iu.setEmptyArm();
-    else if (sample.innerUnionKind === "intArm") iu.setIntArm(sample.innerInt);
-    else if (sample.innerUnionKind === "textArm") iu.setTextArm(sample.innerText);
-    else {
-      const dg = iu.initDeepGroup();
-      dg.setCode(sample.deepCode);
-      dg.setPayload(sample.deepPayload);
-    }
-
-    const tc = root.getTopChoice();
-    if (sample.topChoiceKind === "none") tc.setNone();
-    else if (sample.topChoiceKind === "num") tc.setNum(sample.topNum);
-    else if (sample.topChoiceKind === "subArm") {
-      const ts = tc.initSubArm();
-      ts.setId(sample.topSub.id);
-      ts.setTag(sample.topSub.tag);
-      ts.setFlag(sample.topSub.flag);
-      ts.setRaw(sample.topSub.raw);
-      ts.getNested().setCount(sample.topSub.nestedCount);
-      ts.getNested().setNote(sample.topSub.nestedNote);
-    } else {
-      const ga = tc.initGroupArm();
-      ga.setA(sample.topGroupA);
-      ga.setB(sample.topGroupB);
-      ga.setC(sample.topGroupC);
-    }
-
-    root.initVoidList(sample.voidLen);
-    const bl = root.initBoolList(sample.boolList.length);
-    for (let i = 0; i < sample.boolList.length; i++) bl.set(i, sample.boolList[i] ?? false);
-    const i8l = root.initInt8List(sample.int8List.length);
-    for (let i = 0; i < sample.int8List.length; i++) i8l.set(i, sample.int8List[i] ?? 0);
-    const u16l = root.initUint16List(sample.uint16List.length);
-    for (let i = 0; i < sample.uint16List.length; i++) u16l.set(i, sample.uint16List[i] ?? 0);
-    const i32l = root.initInt32List(sample.int32List.length);
-    for (let i = 0; i < sample.int32List.length; i++) i32l.set(i, sample.int32List[i] ?? 0);
-    const i64l = root.initInt64List(sample.int64List.length);
-    for (let i = 0; i < sample.int64List.length; i++) i64l.set(i, sample.int64List[i] ?? 0n);
-    const tl = root.initTextList(sample.textList.length);
-    for (let i = 0; i < sample.textList.length; i++) tl.set(i, sample.textList[i] ?? "");
-    const dl = root.initDataList(sample.dataList.length);
-    for (let i = 0; i < sample.dataList.length; i++) dl.set(i, sample.dataList[i] ?? new Uint8Array(0));
-    const nl = root.initNestedIntList(sample.nestedIntList.length);
-    for (let i = 0; i < sample.nestedIntList.length; i++) {
-      const inner = sample.nestedIntList[i] ?? [];
-      const dst = nl.init(i, inner.length);
-      for (let j = 0; j < inner.length; j++) dst.set(j, inner[j] ?? 0);
-    }
-    const sl = root.initSubList(sample.subList.length);
-    for (let i = 0; i < sample.subList.length; i++) {
-      const src = sample.subList[i];
-      if (src !== undefined) {
-        const dst = sl.get(i);
-        dst.setId(src.id);
-        dst.setTag(src.tag);
-        dst.setFlag(src.flag);
-        dst.setRaw(src.raw);
-        dst.getNested().setCount(src.nestedCount);
-        dst.getNested().setNote(src.nestedNote);
+      root.getOuterGroup().setGFlag(sample.gFlag);
+      const iu = root.getOuterGroup().getInnerUnion();
+      if (sample.innerUnionKind === "emptyArm") iu.setEmptyArm();
+      else if (sample.innerUnionKind === "intArm") iu.setIntArm(sample.innerInt);
+      else if (sample.innerUnionKind === "textArm") iu.setTextArm(sample.innerText);
+      else {
+        const dg = iu.initDeepGroup();
+        dg.setCode(sample.deepCode);
+        dg.setPayload(sample.deepPayload);
       }
-    }
-    root.initEmptyList(sample.emptyLen);
-    const bsl = root.initBitStructList(sample.bitStructList.length);
-    for (let i = 0; i < sample.bitStructList.length; i++) bsl.get(i).setFlag(sample.bitStructList[i] ?? false);
-    const bysl = root.initByteStructList(sample.byteStructList.length);
-    for (let i = 0; i < sample.byteStructList.length; i++) bysl.get(i).setVal(sample.byteStructList[i] ?? 0);
-    const tsl = root.initTwoByteStructList(sample.twoByteStructList.length);
-    for (let i = 0; i < sample.twoByteStructList.length; i++) tsl.get(i).setVal(sample.twoByteStructList[i] ?? 0);
-    const fsl = root.initFourByteStructList(sample.fourByteStructList.length);
-    for (let i = 0; i < sample.fourByteStructList.length; i++) fsl.get(i).setVal(sample.fourByteStructList[i] ?? 0);
-    const esl = root.initEightByteStructList(sample.eightByteStructList.length);
-    for (let i = 0; i < sample.eightByteStructList.length; i++) esl.get(i).setVal(sample.eightByteStructList[i] ?? 0n);
-    const psl = root.initPtrStructList(sample.ptrStructList.length);
-    for (let i = 0; i < sample.ptrStructList.length; i++) psl.get(i).setLabel(sample.ptrStructList[i] ?? "");
 
-    const tsFrame = msg.toBytes();
-    const { cppUnpacked: cppUnpackedFromTs, cppCanonFlat: cppCanon, cppText } = assertParityWithCpp(
-      "CorpusMessage",
-      tsFrame,
-      false,
-      sample.chunkStep,
-    );
-    assert.deepEqual(
-      Message.fromBytes(cppUnpackedFromTs).getRoot(CorpusMessage).toJSON(),
-      Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
-    );
-
-    const asRecord = (val: unknown): Readonly<Record<string, unknown>> => {
-      if (typeof val !== "object" || val === null || Array.isArray(val)) {
-        throw new Error(\`Expected JSON object, got \${typeof val}\`);
-      }
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(val)) out[k] = v;
-      return out;
-    };
-    const asArray = (val: unknown): readonly unknown[] => {
-      if (!Array.isArray(val)) throw new Error(\`Expected JSON array, got \${typeof val}\`);
-      return val;
-    };
-    const assertJsonFloat = (actual: unknown, expected: number, isF32: boolean): void => {
-      if (expected === Number.POSITIVE_INFINITY) {
-        assert.equal(actual, "Infinity");
-      } else if (expected === Number.NEGATIVE_INFINITY) {
-        assert.equal(actual, "-Infinity");
+      const tc = root.getTopChoice();
+      if (sample.topChoiceKind === "none") tc.setNone();
+      else if (sample.topChoiceKind === "num") tc.setNum(sample.topNum);
+      else if (sample.topChoiceKind === "subArm") {
+        const ts = tc.initSubArm();
+        ts.setId(sample.topSub.id);
+        ts.setTag(sample.topSub.tag);
+        ts.setFlag(sample.topSub.flag);
+        ts.setRaw(sample.topSub.raw);
+        ts.getNested().setCount(sample.topSub.nestedCount);
+        ts.getNested().setNote(sample.topSub.nestedNote);
       } else {
-        assert.equal(typeof actual, "number");
-        if (typeof actual === "number") {
-          const actualVal = isF32 ? Math.fround(actual) : actual;
-          const expectedVal = isF32 ? Math.fround(expected) : expected;
-          assert.ok(Object.is(actualVal, expectedVal), \`float mismatch: \${actualVal} vs \${expectedVal}\`);
+        const ga = tc.initGroupArm();
+        ga.setA(sample.topGroupA);
+        ga.setB(sample.topGroupB);
+        ga.setC(sample.topGroupC);
+      }
+
+      root.initVoidList(sample.voidLen);
+      const bl = root.initBoolList(sample.boolList.length);
+      for (let i = 0; i < sample.boolList.length; i++) bl.set(i, sample.boolList[i] ?? false);
+      const i8l = root.initInt8List(sample.int8List.length);
+      for (let i = 0; i < sample.int8List.length; i++) i8l.set(i, sample.int8List[i] ?? 0);
+      const u16l = root.initUint16List(sample.uint16List.length);
+      for (let i = 0; i < sample.uint16List.length; i++) u16l.set(i, sample.uint16List[i] ?? 0);
+      const i32l = root.initInt32List(sample.int32List.length);
+      for (let i = 0; i < sample.int32List.length; i++) i32l.set(i, sample.int32List[i] ?? 0);
+      const i64l = root.initInt64List(sample.int64List.length);
+      for (let i = 0; i < sample.int64List.length; i++) i64l.set(i, sample.int64List[i] ?? 0n);
+      const tl = root.initTextList(sample.textList.length);
+      for (let i = 0; i < sample.textList.length; i++) tl.set(i, sample.textList[i] ?? "");
+      const dl = root.initDataList(sample.dataList.length);
+      for (let i = 0; i < sample.dataList.length; i++) dl.set(i, sample.dataList[i] ?? new Uint8Array(0));
+      const nl = root.initNestedIntList(sample.nestedIntList.length);
+      for (let i = 0; i < sample.nestedIntList.length; i++) {
+        const inner = sample.nestedIntList[i] ?? [];
+        const dst = nl.init(i, inner.length);
+        for (let j = 0; j < inner.length; j++) dst.set(j, inner[j] ?? 0);
+      }
+      const sl = root.initSubList(sample.subList.length);
+      for (let i = 0; i < sample.subList.length; i++) {
+        const src = sample.subList[i];
+        if (src !== undefined) {
+          const dst = sl.get(i);
+          dst.setId(src.id);
+          dst.setTag(src.tag);
+          dst.setFlag(src.flag);
+          dst.setRaw(src.raw);
+          dst.getNested().setCount(src.nestedCount);
+          dst.getNested().setNote(src.nestedNote);
         }
       }
-    };
-    const assertJsonSub = (
-      rawObj: unknown,
-      exp: { readonly id: bigint; readonly tag: string; readonly flag: boolean; readonly raw: Uint8Array; readonly nestedCount: number; readonly nestedNote: string },
-    ): void => {
-      const obj = asRecord(rawObj);
-      assert.equal(obj.id, exp.id.toString());
-      assert.equal(obj.tag, exp.tag);
-      assert.equal(obj.flag, exp.flag);
-      assert.deepEqual(obj.raw, Array.from(exp.raw));
-      const nested = asRecord(obj.nested);
-      assert.equal(nested.count, exp.nestedCount);
-      assert.equal(nested.note, exp.nestedNote);
-    };
+      root.initEmptyList(sample.emptyLen);
+      const bsl = root.initBitStructList(sample.bitStructList.length);
+      for (let i = 0; i < sample.bitStructList.length; i++) bsl.get(i).setFlag(sample.bitStructList[i] ?? false);
+      const bysl = root.initByteStructList(sample.byteStructList.length);
+      for (let i = 0; i < sample.byteStructList.length; i++) bysl.get(i).setVal(sample.byteStructList[i] ?? 0);
+      const tsl = root.initTwoByteStructList(sample.twoByteStructList.length);
+      for (let i = 0; i < sample.twoByteStructList.length; i++) tsl.get(i).setVal(sample.twoByteStructList[i] ?? 0);
+      const fsl = root.initFourByteStructList(sample.fourByteStructList.length);
+      for (let i = 0; i < sample.fourByteStructList.length; i++) fsl.get(i).setVal(sample.fourByteStructList[i] ?? 0);
+      const esl = root.initEightByteStructList(sample.eightByteStructList.length);
+      for (let i = 0; i < sample.eightByteStructList.length; i++) esl.get(i).setVal(sample.eightByteStructList[i] ?? 0n);
+      const psl = root.initPtrStructList(sample.ptrStructList.length);
+      for (let i = 0; i < sample.ptrStructList.length; i++) psl.get(i).setLabel(sample.ptrStructList[i] ?? "");
 
-    const enumNames = ["foo", "bar", "baz", "qux", "corge"] as const;
-    const cppJsonRaw = new TextDecoder().decode(capnpConvert("binary:json", tsFrame, "CorpusMessage"));
-    const cppJson = asRecord(JSON.parse(cppJsonRaw));
-    assert.equal(cppJson.bFalse, sample.bFalse);
-    assert.equal(cppJson.bTrue, sample.bTrue);
-    assert.equal(cppJson.i8, sample.i8);
-    assert.equal(cppJson.u8, sample.u8);
-    assert.equal(cppJson.i16, sample.i16);
-    assert.equal(cppJson.u16, sample.u16);
-    assert.equal(cppJson.i32, sample.i32);
-    assert.equal(cppJson.u32, sample.u32);
-    assert.equal(cppJson.i64, sample.i64.toString());
-    assert.equal(cppJson.u64, sample.u64.toString());
-    assertJsonFloat(cppJson.f32, sample.f32, true);
-    assertJsonFloat(cppJson.f64, sample.f64, false);
-    assert.equal(cppJson.enumVal, enumNames[sample.enumVal]);
-    assert.equal(cppJson.textVal, sample.textVal);
-    assert.deepEqual(cppJson.dataVal, Array.from(sample.dataVal));
-    assertJsonSub(cppJson.sub, sample.sub);
-
-    const cppOuter = asRecord(cppJson.outerGroup);
-    assert.equal(cppOuter.gFlag, sample.gFlag);
-    const cppInnerUnion = asRecord(cppOuter.innerUnion);
-    assert.ok(sample.innerUnionKind in cppInnerUnion);
-    if (sample.innerUnionKind === "emptyArm") assert.equal(cppInnerUnion.emptyArm, null);
-    else if (sample.innerUnionKind === "intArm") assert.equal(cppInnerUnion.intArm, sample.innerInt.toString());
-    else if (sample.innerUnionKind === "textArm") assert.equal(cppInnerUnion.textArm, sample.innerText);
-    else {
-      const dg = asRecord(cppInnerUnion.deepGroup);
-      assert.equal(dg.code, sample.deepCode);
-      assert.deepEqual(dg.payload, Array.from(sample.deepPayload));
-    }
-
-    const cppTopChoice = asRecord(cppJson.topChoice);
-    assert.ok(sample.topChoiceKind in cppTopChoice);
-    if (sample.topChoiceKind === "none") assert.equal(cppTopChoice.none, null);
-    else if (sample.topChoiceKind === "num") assertJsonFloat(cppTopChoice.num, sample.topNum, false);
-    else if (sample.topChoiceKind === "subArm") {
-      assertJsonSub(cppTopChoice.subArm, sample.topSub);
-    } else {
-      const ga = asRecord(cppTopChoice.groupArm);
-      assert.equal(ga.a, sample.topGroupA);
-      assert.equal(ga.b, sample.topGroupB);
-      assert.equal(ga.c, sample.topGroupC);
-    }
-
-    assert.equal(asArray(cppJson.voidList).length, sample.voidLen);
-    assert.deepEqual(cppJson.boolList, sample.boolList);
-    assert.deepEqual(cppJson.int8List, sample.int8List);
-    assert.deepEqual(cppJson.uint16List, sample.uint16List);
-    assert.deepEqual(cppJson.int32List, sample.int32List);
-    assert.deepEqual(cppJson.int64List, sample.int64List.map((v) => v.toString()));
-    assert.deepEqual(cppJson.textList, sample.textList);
-    assert.deepEqual(cppJson.dataList, sample.dataList.map((d) => Array.from(d)));
-    assert.deepEqual(cppJson.nestedIntList, sample.nestedIntList);
-    const cppSubList = asArray(cppJson.subList);
-    assert.equal(cppSubList.length, sample.subList.length);
-    for (let i = 0; i < sample.subList.length; i++) {
-      const expectedSub = sample.subList[i];
-      if (expectedSub !== undefined) assertJsonSub(cppSubList[i], expectedSub);
-    }
-    assert.equal(asArray(cppJson.emptyList).length, sample.emptyLen);
-    assert.deepEqual(asArray(cppJson.bitStructList).map((x) => asRecord(x).flag), sample.bitStructList);
-    assert.deepEqual(asArray(cppJson.byteStructList).map((x) => asRecord(x).val), sample.byteStructList);
-    assert.deepEqual(asArray(cppJson.twoByteStructList).map((x) => asRecord(x).val), sample.twoByteStructList);
-    assert.deepEqual(asArray(cppJson.fourByteStructList).map((x) => asRecord(x).val), sample.fourByteStructList);
-    assert.deepEqual(asArray(cppJson.eightByteStructList).map((x) => asRecord(x).val), sample.eightByteStructList.map((v) => v.toString()));
-    assert.deepEqual(asArray(cppJson.ptrStructList).map((x) => asRecord(x).label), sample.ptrStructList);
-
-    // Upstream C++ capnp text:binary drops the sign bit of -0.0 and serialize-text.c++ splits messages on raw parens inside quoted literals.
-    const hasNegZero = Object.is(sample.f32, -0) || Object.is(sample.f64, -0) || Object.is(sample.topNum, -0);
-    const hasQuotedParen = /"[^"]*[()][^"]*"/u.test(cppText);
-    if (!hasNegZero && !hasQuotedParen) {
-      const cppReencoded = capnpConvert("text:binary", cppText, "CorpusMessage");
-      assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanon);
+      const tsFrame = msg.toBytes();
+      const { cppUnpacked, cppCanonFlat, cppText } = assertParityWithCpp(
+        "CorpusMessage",
+        tsFrame,
+        false,
+        sample.chunkStep,
+      );
       assert.deepEqual(
-        Message.fromBytes(cppReencoded).getRoot(CorpusMessage).toJSON(),
+        Message.fromBytes(cppUnpacked).getRoot(CorpusMessage).toJSON(),
         Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
       );
-    }
-  }),
-  { seed: 20261226, numRuns: 30 },
-);
-`,
-      "utf-8",
-    );
 
-    execFileSync("node", [runnerPath], { cwd: sharedWorkDir, stdio: "inherit" });
+      const cppJsonRaw = new TextDecoder().decode(capnpConvert("binary:json", tsFrame, "CorpusMessage"));
+      const cppJson = asRecord(JSON.parse(cppJsonRaw));
+      assert.equal(cppJson.bFalse, sample.bFalse);
+      assert.equal(cppJson.bTrue, sample.bTrue);
+      assert.equal(cppJson.i8, sample.i8);
+      assert.equal(cppJson.u8, sample.u8);
+      assert.equal(cppJson.i16, sample.i16);
+      assert.equal(cppJson.u16, sample.u16);
+      assert.equal(cppJson.i32, sample.i32);
+      assert.equal(cppJson.u32, sample.u32);
+      assert.equal(cppJson.i64, sample.i64.toString());
+      assert.equal(cppJson.u64, sample.u64.toString());
+      assertJsonFloat(cppJson.f32, sample.f32, true);
+      assertJsonFloat(cppJson.f64, sample.f64, false);
+      assert.equal(cppJson.enumVal, enumNames[sample.enumVal]);
+      assert.equal(cppJson.textVal, sample.textVal);
+      assert.deepEqual(cppJson.dataVal, Array.from(sample.dataVal));
+      assertJsonSub(cppJson.sub, sample.sub);
+
+      const cppOuter = asRecord(cppJson.outerGroup);
+      assert.equal(cppOuter.gFlag, sample.gFlag);
+      const cppInnerUnion = asRecord(cppOuter.innerUnion);
+      assert.ok(sample.innerUnionKind in cppInnerUnion);
+      if (sample.innerUnionKind === "emptyArm") assert.equal(cppInnerUnion.emptyArm, null);
+      else if (sample.innerUnionKind === "intArm") assert.equal(cppInnerUnion.intArm, sample.innerInt.toString());
+      else if (sample.innerUnionKind === "textArm") assert.equal(cppInnerUnion.textArm, sample.innerText);
+      else {
+        const dg = asRecord(cppInnerUnion.deepGroup);
+        assert.equal(dg.code, sample.deepCode);
+        assert.deepEqual(dg.payload, Array.from(sample.deepPayload));
+      }
+
+      const cppTopChoice = asRecord(cppJson.topChoice);
+      assert.ok(sample.topChoiceKind in cppTopChoice);
+      if (sample.topChoiceKind === "none") assert.equal(cppTopChoice.none, null);
+      else if (sample.topChoiceKind === "num") assertJsonFloat(cppTopChoice.num, sample.topNum, false);
+      else if (sample.topChoiceKind === "subArm") assertJsonSub(cppTopChoice.subArm, sample.topSub);
+      else {
+        const ga = asRecord(cppTopChoice.groupArm);
+        assert.equal(ga.a, sample.topGroupA);
+        assert.equal(ga.b, sample.topGroupB);
+        assert.equal(ga.c, sample.topGroupC);
+      }
+
+      assert.equal(asArray(cppJson.voidList).length, sample.voidLen);
+      assert.deepEqual(cppJson.boolList, sample.boolList);
+      assert.deepEqual(cppJson.int8List, sample.int8List);
+      assert.deepEqual(cppJson.uint16List, sample.uint16List);
+      assert.deepEqual(cppJson.int32List, sample.int32List);
+      assert.deepEqual(cppJson.int64List, sample.int64List.map((v) => v.toString()));
+      assert.deepEqual(cppJson.textList, sample.textList);
+      assert.deepEqual(cppJson.dataList, sample.dataList.map((d) => Array.from(d)));
+      assert.deepEqual(cppJson.nestedIntList, sample.nestedIntList);
+      const cppSubList = asArray(cppJson.subList);
+      assert.equal(cppSubList.length, sample.subList.length);
+      for (let i = 0; i < sample.subList.length; i++) {
+        const expectedSub = sample.subList[i];
+        if (expectedSub !== undefined) assertJsonSub(cppSubList[i], expectedSub);
+      }
+      assert.equal(asArray(cppJson.emptyList).length, sample.emptyLen);
+      assert.deepEqual(asArray(cppJson.bitStructList).map((x) => asRecord(x).flag), sample.bitStructList);
+      assert.deepEqual(asArray(cppJson.byteStructList).map((x) => asRecord(x).val), sample.byteStructList);
+      assert.deepEqual(asArray(cppJson.twoByteStructList).map((x) => asRecord(x).val), sample.twoByteStructList);
+      assert.deepEqual(asArray(cppJson.fourByteStructList).map((x) => asRecord(x).val), sample.fourByteStructList);
+      assert.deepEqual(asArray(cppJson.eightByteStructList).map((x) => asRecord(x).val), sample.eightByteStructList.map((v) => v.toString()));
+      assert.deepEqual(asArray(cppJson.ptrStructList).map((x) => asRecord(x).label), sample.ptrStructList);
+
+      // Upstream C++ capnp text:binary drops the sign bit of -0.0 and serialize-text.c++ splits messages on raw parens inside quoted literals.
+      const hasNegZero = Object.is(sample.f32, -0) || Object.is(sample.f64, -0) || Object.is(sample.topNum, -0);
+      const hasQuotedParen = /"[^"]*[()][^"]*"/u.test(cppText);
+      if (!hasNegZero && !hasQuotedParen) {
+        const cppReencoded = capnpConvert("text:binary", cppText, "CorpusMessage");
+        assert.deepEqual(canonicalizeFlat(cppReencoded), cppCanonFlat);
+        assert.deepEqual(
+          Message.fromBytes(cppReencoded).getRoot(CorpusMessage).toJSON(),
+          Message.fromBytes(tsFrame).getRoot(CorpusMessage).toJSON(),
+        );
+      }
+    }),
+    { seed: 20261226, numRuns: 30 },
+  );
 });

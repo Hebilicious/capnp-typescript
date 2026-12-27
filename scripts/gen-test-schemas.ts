@@ -10,6 +10,7 @@ const outDir = path.join(repoRoot, "test/generated");
 const SCHEMAS = [
   "testdata/calculator.capnp",
   "testdata/rpc-interop.capnp",
+  "testdata/spec-corpus.capnp",
 ] as const;
 
 const cgrBuf = execFileSync(
