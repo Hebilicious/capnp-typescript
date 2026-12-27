@@ -595,8 +595,11 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       },
     );
 
-    conn = new RpcConnection(transport);
-    const boot = conn.bootstrap();
+    const clientConn = new RpcConnection(transport);
+    conn = clientConn;
+    await withHangGuard(
+      (async () => {
+        const boot = clientConn.bootstrap();
 
     {
       const calcCall = boot.call(IFACE_RPC_INTEROP, 0, (root) => {
@@ -619,13 +622,13 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       assert.ok(txCalcIdx >= 0 && txEvalIdx > txCalcIdx && txReadIdx > txEvalIdx, "expected 3-hop pipelined Call frames on wire");
       assert.equal(rxCalcIdx, -1, "expected all 3 pipelined Calls transmitted before first Return arrived (1-RTT)");
 
-      const readRes = await withHangGuard(readCall.promise, "3-hop pipelined read");
+      const readRes = await readCall.promise;
       assert.equal(readRootStruct(readRes.content).getFloat64(0), 42);
       readRes.release();
       valPipe.release();
-      (await withHangGuard(evalCall.promise, "pipelined evaluate")).release();
+      (await evalCall.promise).release();
       calcPipe.release();
-      (await withHangGuard(calcCall.promise, "pipelined calculator")).release();
+      (await calcCall.promise).release();
     }
 
     const calcResp = await boot.call(IFACE_RPC_INTEROP, 0, (root) => {
@@ -954,8 +957,11 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       );
     }
 
-    calc.release();
-    boot.release();
+        calc.release();
+        boot.release();
+      })(),
+      "TS client scenario against C++ server",
+    );
     conn.close();
     socket.destroy();
 
