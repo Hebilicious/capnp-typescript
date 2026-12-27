@@ -687,6 +687,8 @@ await fc.assert(
       ts.setTag(sample.topSub.tag);
       ts.setFlag(sample.topSub.flag);
       ts.setRaw(sample.topSub.raw);
+      ts.getNested().setCount(sample.topSub.nestedCount);
+      ts.getNested().setNote(sample.topSub.nestedNote);
     } else {
       const ga = tc.initGroupArm();
       ga.setA(sample.topGroupA);
@@ -794,29 +796,25 @@ await fc.assert(
         assert.equal(actual, "-Infinity");
       } else {
         assert.equal(typeof actual, "number");
-        const expNum = isF32 ? Math.fround(expected) : expected;
-        if (expNum === 0) {
-          assert.equal(actual, expNum);
-        } else if (typeof actual === "number") {
-          const tol = isF32 ? Math.max(Math.abs(expNum) * 1e-6, 1e-37) : Math.max(Math.abs(expNum) * 1e-12, 1e-300);
-          assert.ok(Math.abs(actual - expNum) <= tol, \`float mismatch: \${actual} vs \${expNum}\`);
+        if (typeof actual === "number") {
+          const actualVal = isF32 ? Math.fround(actual) : actual;
+          const expectedVal = isF32 ? Math.fround(expected) : expected;
+          assert.ok(Object.is(actualVal, expectedVal), \`float mismatch: \${actualVal} vs \${expectedVal}\`);
         }
       }
     };
     const assertJsonSub = (
       rawObj: unknown,
-      exp: { readonly id: bigint; readonly tag: string; readonly flag: boolean; readonly raw: Uint8Array; readonly nestedCount?: number; readonly nestedNote?: string },
+      exp: { readonly id: bigint; readonly tag: string; readonly flag: boolean; readonly raw: Uint8Array; readonly nestedCount: number; readonly nestedNote: string },
     ): void => {
       const obj = asRecord(rawObj);
       assert.equal(obj.id, exp.id.toString());
       assert.equal(obj.tag, exp.tag);
       assert.equal(obj.flag, exp.flag);
       assert.deepEqual(obj.raw, Array.from(exp.raw));
-      if (exp.nestedCount !== undefined && exp.nestedNote !== undefined) {
-        const nested = asRecord(obj.nested);
-        assert.equal(nested.count, exp.nestedCount);
-        assert.equal(nested.note, exp.nestedNote);
-      }
+      const nested = asRecord(obj.nested);
+      assert.equal(nested.count, exp.nestedCount);
+      assert.equal(nested.note, exp.nestedNote);
     };
 
     const enumNames = ["foo", "bar", "baz", "qux", "corge"] as const;
@@ -857,12 +855,7 @@ await fc.assert(
     if (sample.topChoiceKind === "none") assert.equal(cppTopChoice.none, null);
     else if (sample.topChoiceKind === "num") assertJsonFloat(cppTopChoice.num, sample.topNum, false);
     else if (sample.topChoiceKind === "subArm") {
-      assertJsonSub(cppTopChoice.subArm, {
-        id: sample.topSub.id,
-        tag: sample.topSub.tag,
-        flag: sample.topSub.flag,
-        raw: sample.topSub.raw,
-      });
+      assertJsonSub(cppTopChoice.subArm, sample.topSub);
     } else {
       const ga = asRecord(cppTopChoice.groupArm);
       assert.equal(ga.a, sample.topGroupA);
