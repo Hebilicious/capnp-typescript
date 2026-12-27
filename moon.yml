@@ -29,6 +29,7 @@ tasks:
       - "scripts/gen-test-schemas.ts"
       - "testdata/calculator.capnp"
       - "testdata/rpc-interop.capnp"
+      - "testdata/spec-corpus.capnp"
     outputs:
       - "test/generated/**/*"
 

@@ -793,3 +793,36 @@ test("RpcConnection retains imported capabilities returned via exportCap even wh
     server.close();
   }
 });
+
+test("RpcConnection sanitizes embedded NUL bytes in handler error messages without dropping the call or connection", async () => {
+  const [clientTransport, serverTransport] = memoryCapnpTransportPair();
+  const server = new RpcConnection(serverTransport, {
+    bootstrap: {
+      call: (_iface, methodId) => {
+        if (methodId === 0) {
+          throw new Error("boom\0with-nul");
+        }
+        return {
+          build: (root) => {
+            initStructAtPtr(root, new ObjectSize(0, 1)).setText(0, "recovered");
+          },
+        };
+      },
+    },
+  });
+  const client = new RpcConnection(clientTransport);
+  try {
+    const boot = client.bootstrap();
+    await assert.rejects(
+      () => boot.call(0x1n, 0, (root) => { initStructAtPtr(root, new ObjectSize(0, 0)); }).promise,
+      (err: unknown) => err instanceof RpcExceptionError && err.message === "boom\uFFFDwith-nul",
+    );
+    const okRes = await boot.call(0x1n, 1, (root) => { initStructAtPtr(root, new ObjectSize(0, 0)); }).promise;
+    assert.equal(readRootStruct(okRes.content).getText(0), "recovered");
+    okRes.release();
+    boot.release();
+  } finally {
+    client.close();
+    server.close();
+  }
+});

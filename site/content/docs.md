@@ -138,15 +138,15 @@ Every decoder and transport enforces `CapnpLimits`:
 | `nestingLimit` | `64` | Applied as pointer `depthLimit` on incoming RPC messages |
 | `MAX_SEGMENTS` | `512` | Rejects malformed headers declaring too many segments |
 
-Packed single-frame decoding (`unpackCapnpFrame`) rejects trailing packed frames immediately after the first complete frame without expanding subsequent frames.
+Packed single-frame decoding (`unpackCapnpFrame`) rejects trailing packed frames immediately after the first complete frame without expanding subsequent frames. `Text` fields validate UTF-8 and reject embedded NUL (`\0`) bytes, while RPC exception encoding sanitizes embedded NUL bytes to `\uFFFD`.
 
 ## RPC Levels 1–4 scope
 
-- **Level 1 (Two-party):** `Bootstrap`, `Call`, `Return` (`results`, `exception`, `canceled`, `resultsSentElsewhere`, `takeFromOtherQuestion`), `Finish` (including early cancellation with `AbortSignal`), `Resolve`, `Release`, `Disembargo` (`senderLoopback` / `receiverLoopback` E-order embargoes), `Abort`, `Unimplemented`, multi-hop 1-RTT promise pipelining, cross-connection capability proxying, `openRpcStream` backpressure, and `FinalizationRegistry` leak cleanup.
+- **Level 1 (Two-party):** `Bootstrap`, `Call`, `Return` (`results`, `exception`, `canceled`, `resultsSentElsewhere`, `takeFromOtherQuestion`), `Finish` (including early cancellation with `AbortSignal`), `Resolve`, `Release`, `Disembargo` (`senderLoopback` / `receiverLoopback` E-order embargoes), `Abort`, `Unimplemented`, multi-hop 1-RTT promise pipelining, cross-connection capability proxying, `openRpcStream` backpressure, `FinalizationRegistry` leak cleanup, and opt-in `onTrace` lifecycle hooks.
 - **Level 2 (Persistence):** `Persistent` capability interface (`makePersistentCapability`, `PersistentRegistry` / `SturdyRefStore`, `saveCapability`, `conn.restore`, `vat.restore`) with owner/vat sealing (`sealFor`).
 - **Level 3 (Three-party handoff):** Pluggable `VatNetwork`, `MemoryVatNetwork` / `createMemoryVatCluster`, and `Vat` orchestrator (`Provide`, `Accept`, `ThirdPartyCapDescriptor` / `thirdPartyHosted` with Level 1/2 vine fallback, `Disembargo` `accept`/`provide`, `acceptFromThirdParty`).
 - **Level 4 (Capability equivalence):** `Join` protocol (`joinCapabilities`, `vat.joinCapabilities`) across local refs, same-connection imports, and multi-vat proxy diamonds.
 
 ## Reference interop
 
-CI verifies byte-for-byte unpacked and `--packed` framing compatibility against the reference C++ `capnp` CLI (`capnp encode` / `capnp decode` over `testdata/interop.capnp`), plus browser esbuild bundle purity and packed npm tarball installation with `tsc --strict --skipLibCheck=false`.
+CI verifies byte-for-byte unpacked, `--packed`, and canonical parity against the reference C++ `capnp` CLI (`capnp encode`, `capnp decode`, `capnp convert binary:canonical`) across edge-case corpora and a deterministic `fast-check` differential fuzzer, live bidirectional RPC against C++ `libcapnp-rpc` (`TwoPartyServer` and `TwoPartyClient`, unpacked and packed), TLA+/`everystate` Level 1–4 formal lifecycle models with broken-variant negative checks and runtime trace conformance, plus browser esbuild bundle purity and packed npm tarball installation with `tsc --strict --skipLibCheck=false`.
