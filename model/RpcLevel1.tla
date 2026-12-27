@@ -14,14 +14,14 @@ VARIABLES
     impRemote,
     embargo,
     pipeInFlight,
-    directOutOfOrder,
+    directAfterEmbargo,
     doubleRelease,
     closed
 
 vars == <<
     qState, qOnlyPipe, aState, aExportCap, aFinish,
     expRef, impLocal, impRemote,
-    embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed
+    embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed
 >>
 
 Init ==
@@ -35,7 +35,7 @@ Init ==
     /\ impRemote = [c \in Caps |-> 0]
     /\ embargo = "none"
     /\ pipeInFlight = 0
-    /\ directOutOfOrder = FALSE
+    /\ directAfterEmbargo = FALSE
     /\ doubleRelease = FALSE
     /\ closed = FALSE
 
@@ -61,7 +61,7 @@ SendCall(q, onlyPipe) ==
     /\ qState' = [qState EXCEPT ![q] = "pending"]
     /\ qOnlyPipe' = [qOnlyPipe EXCEPT ![q] = onlyPipe]
     /\ aState' = [aState EXCEPT ![q] = "running"]
-    /\ UNCHANGED <<aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ServerReturn(q, c) ==
     /\ ~closed
@@ -77,7 +77,7 @@ ServerReturn(q, c) ==
        ELSE
            /\ aState' = [aState EXCEPT ![q] = "done"]
            /\ expRef' = [expRef EXCEPT ![c] = @ + 2]
-    /\ UNCHANGED <<qState, qOnlyPipe, aFinish, impLocal, impRemote, embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aFinish, impLocal, impRemote, embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ClientReceiveReturn(q) ==
     /\ ~closed
@@ -103,7 +103,7 @@ ClientReceiveReturn(q) ==
            /\ UNCHANGED <<qState, aState, aFinish, expRef, impLocal, impRemote>>
        ELSE
            FALSE
-    /\ UNCHANGED <<qOnlyPipe, aExportCap, embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qOnlyPipe, aExportCap, embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ClientFinishKeep(q) ==
     /\ ~closed
@@ -119,7 +119,7 @@ ClientFinishKeep(q) ==
                   UNCHANGED expRef
        ELSE
            /\ UNCHANGED <<aState, expRef>>
-    /\ UNCHANGED <<qOnlyPipe, aExportCap, impLocal, impRemote, embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qOnlyPipe, aExportCap, impLocal, impRemote, embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ClientCancel(q) ==
     /\ ~closed
@@ -141,7 +141,7 @@ ClientCancel(q) ==
                   UNCHANGED expRef
        ELSE
            /\ UNCHANGED <<aState, expRef>>
-    /\ UNCHANGED <<qOnlyPipe, aExportCap, impLocal, impRemote, embargo, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qOnlyPipe, aExportCap, impLocal, impRemote, embargo, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ClientReleaseImport(c) ==
     /\ ~closed
@@ -157,39 +157,41 @@ ClientReleaseImport(c) ==
            /\ impRemote' = [impRemote EXCEPT ![c] = 0]
        ELSE
            /\ UNCHANGED <<expRef, impRemote, doubleRelease>>
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, embargo, pipeInFlight, directOutOfOrder, closed>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, embargo, pipeInFlight, directAfterEmbargo, closed>>
 
 SendPipelined ==
     /\ ~closed
     /\ embargo = "none"
     /\ pipeInFlight < 2
     /\ pipeInFlight' = pipeInFlight + 1
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, directAfterEmbargo, doubleRelease, closed>>
 
 DeliverPipelined ==
     /\ ~closed
     /\ pipeInFlight > 0
     /\ pipeInFlight' = pipeInFlight - 1
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, directAfterEmbargo, doubleRelease, closed>>
 
 StartEmbargo ==
     /\ ~closed
     /\ embargo = "none"
     /\ pipeInFlight > 0
     /\ embargo' = "active"
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ directAfterEmbargo' = FALSE
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, pipeInFlight, doubleRelease, closed>>
 
 LiftEmbargo ==
     /\ ~closed
     /\ embargo = "active"
     /\ pipeInFlight = 0
     /\ embargo' = "lifted"
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, pipeInFlight, directOutOfOrder, doubleRelease, closed>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, pipeInFlight, directAfterEmbargo, doubleRelease, closed>>
 
 ExecuteDirect ==
     /\ ~closed
     /\ embargo /= "active"
-    /\ UNCHANGED vars
+    /\ directAfterEmbargo' = (embargo = "lifted")
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, doubleRelease, closed>>
 
 CleanClose ==
     /\ ~closed
@@ -198,7 +200,7 @@ CleanClose ==
     /\ embargo /= "active"
     /\ pipeInFlight = 0
     /\ closed' = TRUE
-    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, directOutOfOrder, doubleRelease>>
+    /\ UNCHANGED <<qState, qOnlyPipe, aState, aExportCap, aFinish, expRef, impLocal, impRemote, embargo, pipeInFlight, directAfterEmbargo, doubleRelease>>
 
 Next ==
     \/ \E q \in Questions : \E onlyPipe \in BOOLEAN : SendCall(q, onlyPipe)
@@ -229,7 +231,8 @@ NoLeakedTablesOnClose ==
         /\ \A c \in Caps : expRef[c] = 0 /\ impLocal[c] = 0 /\ impRemote[c] = 0
         /\ \A q \in Questions : aState[q] \in {"unused", "finalized"}
 
-EOrderPreserved == ~directOutOfOrder
+EOrderPreserved ==
+    directAfterEmbargo => (embargo /= "active" /\ pipeInFlight = 0)
 
 FinalizedAnswerNeverReopens ==
     [][\A q \in Questions : aState[q] = "finalized" => aState'[q] = "finalized"]_vars

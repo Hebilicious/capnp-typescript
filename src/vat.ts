@@ -496,6 +496,14 @@ export class Vat {
     });
   }
 
+  private emitTrace(event: VatTraceEvent): void {
+    if (this.onTrace === undefined) return;
+    try {
+      this.onTrace(event);
+    } catch {
+    }
+  }
+
   get isClosed(): boolean {
     return this.closed;
   }
@@ -735,7 +743,7 @@ export class Vat {
     const finishVine = () => {
       releaseVine();
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "l3:releaseVine", nonce: nonceHex });
+        this.emitTrace({ kind: "l3:releaseVine", nonce: nonceHex });
       }
     };
     const existingConn = this.getConnection(hostVatId);
@@ -827,7 +835,7 @@ export class Vat {
         this.disembargoedKeys.delete(key);
         this.provideQuestionKeys.delete(qKey);
         if (this.onTrace !== undefined) {
-          this.onTrace({
+          this.emitTrace({
             kind: "l3:provide",
             providerVat: providerLabel,
             recipientVat: recipientLabel,
@@ -852,7 +860,7 @@ export class Vat {
       };
       this.provisions.set(key, record);
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "l3:provide",
           providerVat: providerLabel,
           recipientVat: recipientLabel,
@@ -873,7 +881,7 @@ export class Vat {
       };
       this.provisions.set(key, record);
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "l3:provide",
           providerVat: providerLabel,
           recipientVat: recipientLabel,
@@ -894,7 +902,7 @@ export class Vat {
           this.provideQuestionKeys.delete(qKey);
           this.disembargoedKeys.delete(key);
           if (this.onTrace !== undefined) {
-            this.onTrace({
+            this.emitTrace({
               kind: "l3:cancelProvide",
               nonce: nonceHex,
               provideQKeyLive: this.provideQuestionKeys.has(qKey),
@@ -944,7 +952,7 @@ export class Vat {
       const cap = this.joinProvisions.get(joinKey);
       if (cap === undefined) {
         if (this.onTrace !== undefined) {
-          this.onTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: false });
+          this.emitTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: false });
         }
         return {
           promise: Promise.reject(new RpcExceptionError("Unknown or invalid Join provision.", RpcExceptionType.FAILED)),
@@ -953,7 +961,7 @@ export class Vat {
       }
       this.joinProvisions.delete(joinKey);
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: true });
+        this.emitTrace({ kind: "l4:joinAccept", joinId: parsed.joinId, succeeded: true });
       }
       return {
         promise: Promise.resolve({ kind: "cap", cap }),
@@ -983,7 +991,7 @@ export class Vat {
         }
         this.disembargoedKeys.delete(key);
         if (this.onTrace !== undefined) {
-          this.onTrace({
+          this.emitTrace({
             kind: "l3:accept",
             recipientVat: recipientLabel,
             providerVat: providerLabel,
@@ -1001,7 +1009,7 @@ export class Vat {
       }
       if (existing.pendingAccept !== undefined) {
         if (this.onTrace !== undefined) {
-          this.onTrace({
+          this.emitTrace({
             kind: "l3:accept",
             recipientVat: recipientLabel,
             providerVat: providerLabel,
@@ -1025,7 +1033,7 @@ export class Vat {
       promise.catch(() => {});
       existing.pendingAccept = { embargo: true, resolve: resolveAccept, reject: rejectAccept };
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "l3:accept",
           recipientVat: recipientLabel,
           providerVat: providerLabel,
@@ -1048,7 +1056,7 @@ export class Vat {
 
     if (this.pendingAccepts.has(key)) {
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "l3:accept",
           recipientVat: recipientLabel,
           providerVat: providerLabel,
@@ -1074,7 +1082,7 @@ export class Vat {
     const pending: PendingAcceptRecord = { embargo, resolve: resolveAccept, reject: rejectAccept };
     this.pendingAccepts.set(key, pending);
     if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "l3:accept",
         recipientVat: recipientLabel,
         providerVat: providerLabel,
@@ -1115,7 +1123,7 @@ export class Vat {
       this.provideQuestionKeys.delete(qKey);
       this.disembargoedKeys.delete(key);
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "l3:disembargoProvide",
           providerVat: vatIdToString(providerVatId),
           nonce: nonceHex,
@@ -1126,7 +1134,7 @@ export class Vat {
       pa.resolve(record.payload);
       record.resolveProvide?.();
     } else if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "l3:disembargoProvide",
         providerVat: vatIdToString(providerVatId),
         nonce: nonceHex,
@@ -1151,7 +1159,7 @@ export class Vat {
       || keyPart.share.byteLength === 0
     ) {
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
+        this.emitTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
       }
       throw new RpcExceptionError("Invalid JoinKeyPart parameters.", RpcExceptionType.FAILED);
     }
@@ -1172,7 +1180,7 @@ export class Vat {
       || bucket.receivedParts.has(keyPart.partNum)
     ) {
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
+        this.emitTrace({ kind: "l4:joinPartRejected", joinId: keyPart.joinId, partNum: keyPart.partNum });
       }
       throw new RpcExceptionError("Conflicting or duplicate JoinKeyPart.", RpcExceptionType.FAILED);
     }
@@ -1193,7 +1201,7 @@ export class Vat {
       this.joinBuckets.delete(bucketKey);
     }
     if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "l4:joinPart",
         joinId: keyPart.joinId,
         partNum: keyPart.partNum,
@@ -1216,7 +1224,7 @@ export class Vat {
           this.joinProvisions.delete(createdJoinProvisionKey);
         }
         if (this.onTrace !== undefined) {
-          this.onTrace({ kind: "l4:joinCancel", joinId: keyPart.joinId });
+          this.emitTrace({ kind: "l4:joinCancel", joinId: keyPart.joinId });
         }
       },
     };

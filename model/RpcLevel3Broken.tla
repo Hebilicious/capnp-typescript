@@ -8,13 +8,14 @@ DeliverToWrongVat(vat) ==
     /\ acceptState' = "delivered"
     /\ acceptVat' = vat
     /\ provideQKeyLive' = FALSE
-    /\ unauthAccepted' = TRUE
-    /\ UNCHANGED <<expectedRecipient, acceptEmbargo, disembargoed, vineLive, duplicateAccepted, prematureVineRelease>>
+    /\ acceptDeliveries' = acceptDeliveries + 1
+    /\ UNCHANGED <<expectedRecipient, acceptEmbargo, disembargoed, vineLive>>
 
 AllowSecondAccept ==
-    /\ acceptState \in {"pending", "delivered"}
-    /\ duplicateAccepted' = TRUE
-    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, vineLive, unauthAccepted, prematureVineRelease>>
+    /\ acceptState = "delivered"
+    /\ acceptDeliveries < 2
+    /\ acceptDeliveries' = acceptDeliveries + 1
+    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, vineLive>>
 
 DeliverWithoutEmbargo ==
     /\ provisionState = "waitingEmbargo"
@@ -22,15 +23,16 @@ DeliverWithoutEmbargo ==
     /\ provisionState' = "delivered"
     /\ acceptState' = "delivered"
     /\ provideQKeyLive' = FALSE
-    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, disembargoed, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ acceptDeliveries' = acceptDeliveries + 1
+    /\ UNCHANGED <<expectedRecipient, acceptVat, acceptEmbargo, disembargoed, vineLive>>
 
 ReleaseVineEarly ==
     /\ vineLive
+    /\ provisionState = "waitingEmbargo"
     /\ acceptEmbargo
     /\ ~disembargoed
     /\ vineLive' = FALSE
-    /\ prematureVineRelease' = TRUE
-    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, duplicateAccepted, unauthAccepted>>
+    /\ UNCHANGED <<provisionState, expectedRecipient, acceptState, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, acceptDeliveries>>
 
 LeakProvideKeyOnDelivery ==
     /\ provisionState = "provided"
@@ -38,12 +40,13 @@ LeakProvideKeyOnDelivery ==
     /\ provisionState' = "delivered"
     /\ acceptState' = "delivered"
     /\ acceptVat' = expectedRecipient
-    /\ UNCHANGED <<expectedRecipient, acceptEmbargo, disembargoed, provideQKeyLive, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ acceptDeliveries' = acceptDeliveries + 1
+    /\ UNCHANGED <<expectedRecipient, acceptEmbargo, disembargoed, provideQKeyLive, vineLive>>
 
 RevertDelivery ==
     /\ acceptState = "delivered"
     /\ acceptState' = "rejected"
-    /\ UNCHANGED <<provisionState, expectedRecipient, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, vineLive, duplicateAccepted, unauthAccepted, prematureVineRelease>>
+    /\ UNCHANGED <<provisionState, expectedRecipient, acceptVat, acceptEmbargo, disembargoed, provideQKeyLive, vineLive, acceptDeliveries>>
 
 BrokenRecipientAuthenticated ==
     Init /\ [][Next \/ \E v \in Vats : DeliverToWrongVat(v)]_vars

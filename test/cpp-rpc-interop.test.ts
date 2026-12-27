@@ -4,6 +4,8 @@ import net from "node:net";
 import { test } from "node:test";
 
 import { streamCapnpTransport } from "../src/node.ts";
+import type { CapnpConnectionTransport } from "../src/framing.ts";
+import { decodeRpcMessage } from "../src/rpc-schema.ts";
 import {
   RpcConnection,
   RpcExceptionError,
@@ -490,6 +492,48 @@ function createTsInteropServer(): { capability: RpcCapability; stats: ServerStat
   return { capability: interopCap, stats };
 }
 
+const PROCESS_HANG_GUARD_MS = 20_000;
+
+function withHangGuard<T>(promise: Promise<T>, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out after ${PROCESS_HANG_GUARD_MS}ms waiting for ${label}.`));
+    }, PROCESS_HANG_GUARD_MS);
+    timer.unref();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
+}
+
+function observeTransport(
+  inner: CapnpConnectionTransport,
+  onSend: (frame: Uint8Array) => void,
+  onReceive: (frame: Uint8Array) => void,
+): CapnpConnectionTransport {
+  return {
+    send: (frame) => {
+      onSend(frame);
+      inner.send(frame);
+    },
+    onFrame: (handler) => {
+      inner.onFrame((frame) => {
+        onReceive(frame);
+        handler(frame);
+      });
+    },
+    onClose: (handler) => inner.onClose(handler),
+    close: (code, reason) => inner.close(code, reason),
+  };
+}
+
 async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean): Promise<void> {
   const args = packed ? ["server", "--packed"] : ["server"];
   const proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -498,30 +542,60 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
     stderrBuf += chunk.toString("utf-8");
   });
 
-  const port = await new Promise<number>((resolve, reject) => {
-    let stdoutBuf = "";
-    const onData = (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf-8");
-      const match = /READY (\d+)\n/u.exec(stdoutBuf);
-      if (match?.[1] !== undefined) {
-        proc.stdout.off("data", onData);
-        resolve(Number(match[1]));
-      }
-    };
-    proc.stdout.on("data", onData);
-    proc.once("exit", (code) => {
-      reject(new Error(`C++ server exited early with code ${String(code)}:\n${stderrBuf}`));
-    });
-    proc.once("error", reject);
-  });
-
-  const socket = await new Promise<net.Socket>((resolve, reject) => {
-    const s = net.createConnection({ host: "127.0.0.1", port }, () => resolve(s));
-    s.once("error", reject);
-  });
-
-  const conn = new RpcConnection(streamCapnpTransport(socket, undefined, packed));
+  let socket: net.Socket | undefined;
+  let conn: RpcConnection | undefined;
   try {
+    const port = await withHangGuard(
+      new Promise<number>((resolve, reject) => {
+        let stdoutBuf = "";
+        const onData = (chunk: Buffer) => {
+          stdoutBuf += chunk.toString("utf-8");
+          const match = /READY (\d+)\n/u.exec(stdoutBuf);
+          if (match?.[1] !== undefined) {
+            proc.stdout.off("data", onData);
+            resolve(Number(match[1]));
+          }
+        };
+        proc.stdout.on("data", onData);
+        proc.once("exit", (code) => {
+          reject(new Error(`C++ server exited early with code ${String(code)}:\n${stderrBuf}`));
+        });
+        proc.once("error", reject);
+      }),
+      "C++ server READY",
+    );
+
+    socket = await withHangGuard(
+      new Promise<net.Socket>((resolve, reject) => {
+        const s = net.createConnection({ host: "127.0.0.1", port }, () => resolve(s));
+        s.once("error", reject);
+      }),
+      "TCP connect to C++ server",
+    );
+
+    const wireLog: Array<{ readonly dir: "tx" | "rx"; readonly kind: string; readonly qid?: number; readonly targetQid?: number }> = [];
+    const transport = observeTransport(
+      streamCapnpTransport(socket, undefined, packed),
+      (frame) => {
+        const { body } = decodeRpcMessage(frame);
+        if (body.kind === "call") {
+          wireLog.push({
+            dir: "tx",
+            kind: "call",
+            qid: body.call.questionId,
+            ...(body.call.target.kind === "promisedAnswer" ? { targetQid: body.call.target.answer.questionId } : {}),
+          });
+        }
+      },
+      (frame) => {
+        const { body } = decodeRpcMessage(frame);
+        if (body.kind === "return") {
+          wireLog.push({ dir: "rx", kind: "return", qid: body.ret.answerId });
+        }
+      },
+    );
+
+    conn = new RpcConnection(transport);
     const boot = conn.bootstrap();
 
     {
@@ -537,13 +611,21 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
       const readCall = valPipe.call(IFACE_VALUE, 0, (root) => {
         initStructAtPtr(root, new ObjectSize(0, 0));
       });
-      const readRes = await readCall.promise;
+
+      const txCalcIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === calcCall.questionId);
+      const txEvalIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === evalCall.questionId && e.targetQid === calcCall.questionId);
+      const txReadIdx = wireLog.findIndex((e) => e.dir === "tx" && e.kind === "call" && e.qid === readCall.questionId && e.targetQid === evalCall.questionId);
+      const rxCalcIdx = wireLog.findIndex((e) => e.dir === "rx" && e.kind === "return" && e.qid === calcCall.questionId);
+      assert.ok(txCalcIdx >= 0 && txEvalIdx > txCalcIdx && txReadIdx > txEvalIdx, "expected 3-hop pipelined Call frames on wire");
+      assert.equal(rxCalcIdx, -1, "expected all 3 pipelined Calls transmitted before first Return arrived (1-RTT)");
+
+      const readRes = await withHangGuard(readCall.promise, "3-hop pipelined read");
       assert.equal(readRootStruct(readRes.content).getFloat64(0), 42);
       readRes.release();
       valPipe.release();
-      (await evalCall.promise).release();
+      (await withHangGuard(evalCall.promise, "pipelined evaluate")).release();
       calcPipe.release();
-      (await calcCall.promise).release();
+      (await withHangGuard(calcCall.promise, "pipelined calculator")).release();
     }
 
     const calcResp = await boot.call(IFACE_RPC_INTEROP, 0, (root) => {
@@ -874,28 +956,55 @@ async function runTsClientAgainstCppServer(binaryPath: string, packed: boolean):
 
     calc.release();
     boot.release();
-  } finally {
     conn.close();
     socket.destroy();
-  }
 
-  const exitCode = await new Promise<number | null>((resolve, reject) => {
-    if (proc.exitCode !== null) {
-      resolve(proc.exitCode);
-      return;
+    const exitCode = await withHangGuard(
+      new Promise<number | null>((resolve, reject) => {
+        if (proc.exitCode !== null) {
+          resolve(proc.exitCode);
+          return;
+        }
+        proc.once("exit", (code) => resolve(code));
+        proc.once("error", reject);
+      }),
+      "C++ server exit",
+    );
+    assert.equal(exitCode, 0, `C++ server exited with ${String(exitCode)}:\n${stderrBuf}`);
+  } finally {
+    conn?.close();
+    socket?.destroy();
+    if (proc.exitCode === null) {
+      proc.kill("SIGKILL");
     }
-    proc.once("exit", (code) => resolve(code));
-    proc.once("error", reject);
-  });
-  assert.equal(exitCode, 0, `C++ server exited with ${String(exitCode)}:\n${stderrBuf}`);
+  }
 }
 
 async function runCppClientAgainstTsServer(binaryPath: string, packed: boolean): Promise<void> {
   const { capability, stats } = createTsInteropServer();
   const activeConnections = new Set<RpcConnection>();
+  let observedPipelinedBeforeReturn = false;
+  const returnedAnswerIds = new Set<number>();
 
   const server = net.createServer((socket) => {
-    const conn = new RpcConnection(streamCapnpTransport(socket, undefined, packed), {
+    const transport = observeTransport(
+      streamCapnpTransport(socket, undefined, packed),
+      (frame) => {
+        const { body } = decodeRpcMessage(frame);
+        if (body.kind === "return") returnedAnswerIds.add(body.ret.answerId);
+      },
+      (frame) => {
+        const { body } = decodeRpcMessage(frame);
+        if (
+          body.kind === "call"
+          && body.call.target.kind === "promisedAnswer"
+          && !returnedAnswerIds.has(body.call.target.answer.questionId)
+        ) {
+          observedPipelinedBeforeReturn = true;
+        }
+      },
+    );
+    const conn = new RpcConnection(transport, {
       bootstrap: capability,
     });
     activeConnections.add(conn);
@@ -905,39 +1014,55 @@ async function runCppClientAgainstTsServer(binaryPath: string, packed: boolean):
     });
   });
 
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (addr === null || typeof addr === "string") {
-        reject(new Error("Expected TCP address"));
-        return;
-      }
-      resolve(addr.port);
-    });
-  });
+  const port = await withHangGuard(
+    new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (addr === null || typeof addr === "string") {
+          reject(new Error("Expected TCP address"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    }),
+    "TS server listen",
+  );
 
+  let proc: ReturnType<typeof spawn> | undefined;
   try {
     const args = packed ? ["client", String(port), "--packed"] : ["client", String(port)];
-    const proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    proc = child;
     let stderrBuf = "";
     let stdoutBuf = "";
-    proc.stdout.on("data", (chunk: Buffer) => {
+    child.stdout.on("data", (chunk: Buffer) => {
       stdoutBuf += chunk.toString("utf-8");
     });
-    proc.stderr.on("data", (chunk: Buffer) => {
+    child.stderr.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf-8");
     });
 
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      proc.once("exit", (code) => resolve(code));
-      proc.once("error", reject);
-    });
+    const exitCode = await withHangGuard(
+      new Promise<number | null>((resolve, reject) => {
+        if (child.exitCode !== null) {
+          resolve(child.exitCode);
+          return;
+        }
+        child.once("exit", (code) => resolve(code));
+        child.once("error", reject);
+      }),
+      "C++ client exit",
+    );
     assert.equal(exitCode, 0, `C++ client failed (code=${String(exitCode)}):\nstdout:\n${stdoutBuf}\nstderr:\n${stderrBuf}`);
+    assert.equal(observedPipelinedBeforeReturn, true, "expected C++ client pipelined Calls to arrive before source Return");
     assert.equal(stats.activeTracked, 0);
     assert.ok(stats.releasedTracked >= 1);
     assert.ok(stats.canceledHolds >= 1);
   } finally {
+    if (proc !== undefined && proc.exitCode === null) {
+      proc.kill("SIGKILL");
+    }
     for (const conn of activeConnections) conn.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());

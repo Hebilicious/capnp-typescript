@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
 import { memoryCapnpTransportPair } from "../src/framing.ts";
 import {
+  PersistentRegistry,
   RpcConnection,
   Vat,
   createMemoryVatCluster,
   initStructAtPtr,
   joinCapabilities,
   readRootStruct,
+  saveCapability,
+  vatIdFromString,
   writeInterfaceField,
   writeJoinKeyPart,
 } from "../src/rpc.ts";
@@ -34,11 +36,13 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 }
 
 function assertTraceConforms(
-  spec: "RpcLevel1" | "RpcLevel3" | "RpcLevel4",
+  spec: "RpcLevel1" | "RpcLevel2" | "RpcLevel3" | "RpcLevel4",
   observations: readonly TraceObservation[],
 ): void {
   assert.ok(observations.length > 0, `Trace for ${spec} must not be empty.`);
-  const dir = mkdtempSync(path.join(tmpdir(), "capnp-ts-conform-"));
+  const tmpRoot = path.join(repoRoot, ".tmp");
+  mkdirSync(tmpRoot, { recursive: true });
+  const dir = mkdtempSync(path.join(tmpRoot, "conform-"));
   try {
     const tracePath = path.join(dir, `${spec}.jsonl`);
     writeFileSync(tracePath, observations.map((o) => JSON.stringify(o)).join("\n") + "\n", "utf-8");
@@ -123,6 +127,13 @@ test("Level 1 TLA+ conformance: real RpcConnection call, capability return, Fini
   const workerExpId = srvRet.event.exportIds[0];
   assert.ok(workerExpId !== undefined);
 
+  const srvFinish = events.find((e) => e.side === "server" && e.event.kind === "serverFinish" && e.event.answerId === qid);
+  assert.ok(srvFinish !== undefined && srvFinish.event.kind === "serverFinish");
+  const srvRelease = events.find(
+    (e) => e.side === "server" && e.event.kind === "serverReleaseExport" && e.event.exportId === workerExpId && e.event.remainingRefCount === 0,
+  );
+  assert.ok(srvRelease !== undefined && srvRelease.event.kind === "serverReleaseExport");
+
   const observations: TraceObservation[] = [];
   for (const { side, event } of events) {
     if (side === "client" && event.kind === "sendCall" && event.questionId === qid) {
@@ -134,18 +145,33 @@ test("Level 1 TLA+ conformance: real RpcConnection call, capability return, Fini
         state: { expRef: { c1: event.expRefs[workerExpId] ?? 0 } },
       });
     } else if (side === "client" && event.kind === "clientReceiveReturn" && event.questionId === qid) {
+      const impCount = event.impRefs[workerExpId];
       observations.push({
         action: "ClientReceiveReturn",
         params: ["q1"],
-        state: { impLocal: { c1: 1 }, impRemote: { c1: 1 } },
+        state: {
+          impLocal: { c1: impCount?.local ?? -1 },
+          impRemote: { c1: impCount?.remote ?? -1 },
+        },
       });
-    } else if (side === "client" && event.kind === "clientFinish" && event.questionId === qid && !event.releaseResultCaps) {
-      observations.push({ action: "ClientFinishKeep", params: ["q1"] });
+    } else if (side === "server" && event.kind === "serverFinish" && event.answerId === qid && !event.releaseResultCaps) {
+      observations.push({
+        action: "ClientFinishKeep",
+        params: ["q1"],
+        state: {
+          aState: { q1: event.finalized ? "finalized" : "done", "...": "unused" },
+          expRef: { c1: event.expRefs[workerExpId] ?? 0 },
+        },
+      });
     } else if (side === "client" && event.kind === "clientReleaseImport" && event.importId === workerExpId) {
       observations.push({
         action: "ClientReleaseImport",
         params: ["c1"],
-        state: { impLocal: { c1: event.localRefs }, impRemote: { c1: event.remoteRefs } },
+        state: {
+          impLocal: { c1: event.localRefs },
+          impRemote: { c1: event.remoteRefs },
+          expRef: { c1: srvRelease.event.remainingRefCount },
+        },
       });
     } else if (side === "server" && event.kind === "close") {
       observations.push({
@@ -269,14 +295,16 @@ test("Level 1 TLA+ conformance: real Disembargo E-order trace conforms to RpcLev
   const IFACE_ECHO = 0x91000003n;
   const IFACE_FN = 0x91000004n;
   const observations: TraceObservation[] = [];
+  let inFlightPipelined = 0;
 
   const localFn: RpcCapability = {
     call: (_iface, _method, params) => {
       const tag = readRootStruct(params).getText(0);
       if (tag === "pipelined") {
-        observations.push({ action: "DeliverPipelined" });
+        inFlightPipelined -= 1;
+        observations.push({ action: "DeliverPipelined", state: { pipeInFlight: inFlightPipelined } });
       } else {
-        observations.push({ action: "ExecuteDirect" });
+        observations.push({ action: "ExecuteDirect", state: { pipeInFlight: inFlightPipelined } });
       }
       return { build: (r) => { initStructAtPtr(r, new ObjectSize(0, 1)).setText(0, tag); } };
     },
@@ -302,9 +330,9 @@ test("Level 1 TLA+ conformance: real Disembargo E-order trace conforms to RpcLev
   const client = new RpcConnection(cTr, {
     onTrace: (event) => {
       if (event.kind === "embargoStart") {
-        observations.push({ action: "StartEmbargo", state: { embargo: "active" } });
+        observations.push({ action: "StartEmbargo", state: { embargo: "active", pipeInFlight: inFlightPipelined } });
       } else if (event.kind === "embargoLift") {
-        observations.push({ action: "LiftEmbargo", state: { embargo: "lifted", pipeInFlight: 0 } });
+        observations.push({ action: "LiftEmbargo", state: { embargo: "lifted", pipeInFlight: inFlightPipelined } });
       }
     },
   });
@@ -315,7 +343,8 @@ test("Level 1 TLA+ conformance: real Disembargo E-order trace conforms to RpcLev
     writeInterfaceField(p, 0, addCap(localFn));
   });
   const pipe = echoCall.pipeline(0);
-  observations.push({ action: "SendPipelined" });
+  inFlightPipelined += 1;
+  observations.push({ action: "SendPipelined", state: { pipeInFlight: inFlightPipelined } });
   const pCall = pipe.call(IFACE_FN, 0, (r) => {
     initStructAtPtr(r, new ObjectSize(0, 1)).setText(0, "pipelined");
   });
@@ -333,9 +362,112 @@ test("Level 1 TLA+ conformance: real Disembargo E-order trace conforms to RpcLev
   boot.release();
   client.close();
   server.close();
-  observations.push({ action: "CleanClose", state: { closed: true } });
+  observations.push({ action: "CleanClose", state: { closed: true, pipeInFlight: inFlightPipelined } });
 
   assertTraceConforms("RpcLevel1", observations);
+});
+
+test("Level 1: throwing onTrace observer never interrupts RPC calls or close cleanup", async () => {
+  const IFACE = 0x91000005n;
+  let exportReleased = false;
+  let onCloseCalled = false;
+  const cap: RpcCapability = {
+    call: () => ({ build: (r) => { initStructAtPtr(r, new ObjectSize(0, 1)).setText(0, "alive"); } }),
+    onRelease: () => { exportReleased = true; },
+  };
+  const [cTr, sTr] = memoryCapnpTransportPair();
+  const server = new RpcConnection(sTr, {
+    bootstrap: cap,
+    onTrace: () => { throw new Error("observer failure"); },
+    onClose: () => { onCloseCalled = true; },
+  });
+  const client = new RpcConnection(cTr, {
+    onTrace: () => { throw new Error("observer failure"); },
+  });
+  try {
+    const boot = client.bootstrap();
+    const res = await boot.call(IFACE, 0, (r) => { initStructAtPtr(r, new ObjectSize(0, 0)); }).promise;
+    assert.equal(readRootStruct(res.content).getText(0), "alive");
+    res.release();
+    boot.release();
+  } finally {
+    client.close();
+    server.close();
+  }
+  assert.equal(exportReleased, true);
+  assert.equal(onCloseCalled, true);
+});
+
+test("Level 2 TLA+ conformance: real PersistentRegistry save, disconnect, reconnect, owner sealing, and revoke conform to RpcLevel2", async () => {
+  const IFACE_NOTE = 0x92000001n;
+  const observations: TraceObservation[] = [];
+  const { cluster } = createMemoryVatCluster(["vHost", "vAlice", "vMallory"]);
+  const registry = new PersistentRegistry();
+  const noteCap: RpcCapability = {
+    call: () => ({ build: (r) => { initStructAtPtr(r, new ObjectSize(0, 1)).setText(0, "persisted"); } }),
+  };
+  const persistentNote = registry.register(noteCap);
+
+  const host = new Vat(cluster.networkFor("vHost"), {
+    bootstrap: persistentNote,
+    persistentRegistry: registry,
+  });
+  const alice = new Vat(cluster.networkFor("vAlice"));
+  const mallory = new Vat(cluster.networkFor("vMallory"));
+
+  try {
+    const bootAlice = alice.bootstrap("vHost");
+    const sturdyRef = await saveCapability(bootAlice, { sealFor: vatIdFromString("vAlice") });
+    observations.push({ action: "Save", params: ["vAlice"], state: { saved: true, sealedOwner: "vAlice" } });
+    bootAlice.release();
+
+    alice.disconnect("vHost");
+    observations.push({ action: "Disconnect", state: { connected: false } });
+
+    await alice.connect("vHost");
+    observations.push({ action: "Reconnect", state: { connected: true } });
+
+    const malloryRestored = mallory.restore("vHost", sturdyRef);
+    let malloryOutcome: "ok" | "rejected" = "ok";
+    try {
+      const mRes = await malloryRestored.call(IFACE_NOTE, 0, (r) => { initStructAtPtr(r, new ObjectSize(0, 0)); }).promise;
+      mRes.release();
+    } catch {
+      malloryOutcome = "rejected";
+    }
+    malloryRestored.release();
+    observations.push({ action: "Restore", params: ["vMallory"], state: { restoreOutcome: malloryOutcome } });
+    assert.equal(malloryOutcome, "rejected");
+
+    const aliceRestored = alice.restore("vHost", sturdyRef);
+    const aRes = await aliceRestored.call(IFACE_NOTE, 0, (r) => { initStructAtPtr(r, new ObjectSize(0, 0)); }).promise;
+    assert.equal(readRootStruct(aRes.content).getText(0), "persisted");
+    aRes.release();
+    aliceRestored.release();
+    observations.push({ action: "Restore", params: ["vAlice"], state: { restoreOutcome: "ok", restoredBy: "vAlice" } });
+
+    registry.revoke(sturdyRef);
+    observations.push({ action: "Revoke", state: { saved: false } });
+
+    const afterRevoke = alice.restore("vHost", sturdyRef);
+    let revokedOutcome: "ok" | "rejected" = "ok";
+    try {
+      const rRes = await afterRevoke.call(IFACE_NOTE, 0, (r) => { initStructAtPtr(r, new ObjectSize(0, 0)); }).promise;
+      rRes.release();
+    } catch {
+      revokedOutcome = "rejected";
+    }
+    afterRevoke.release();
+    observations.push({ action: "Restore", params: ["vAlice"], state: { restoreOutcome: revokedOutcome } });
+    assert.equal(revokedOutcome, "rejected");
+  } finally {
+    mallory.close();
+    alice.close();
+    host.close();
+    cluster.closeAll();
+  }
+
+  assertTraceConforms("RpcLevel2", observations);
 });
 
 test("Level 3 TLA+ conformance: real 3-Vat Provide-first, Accept-first, and embargoed handoff traces conform to RpcLevel3", async () => {

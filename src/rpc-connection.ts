@@ -191,7 +191,14 @@ export interface RpcVatHooks {
 export type RpcTraceEvent =
   | { readonly kind: "sendCall"; readonly questionId: number; readonly onlyPromisePipeline: boolean; readonly isPipelined: boolean }
   | { readonly kind: "serverReturn"; readonly answerId: number; readonly exportIds: readonly number[]; readonly finalized: boolean; readonly expRefs: Readonly<Record<number, number>> }
-  | { readonly kind: "clientReceiveReturn"; readonly questionId: number; readonly importIds: readonly number[]; readonly canceled: boolean; readonly onlyPromisePipeline: boolean }
+  | {
+    readonly kind: "clientReceiveReturn";
+    readonly questionId: number;
+    readonly importIds: readonly number[];
+    readonly impRefs: Readonly<Record<number, { readonly local: number; readonly remote: number }>>;
+    readonly canceled: boolean;
+    readonly onlyPromisePipeline: boolean;
+  }
   | { readonly kind: "clientFinish"; readonly questionId: number; readonly releaseResultCaps: boolean }
   | { readonly kind: "serverFinish"; readonly answerId: number; readonly releaseResultCaps: boolean; readonly finalized: boolean; readonly expRefs: Readonly<Record<number, number>> }
   | { readonly kind: "clientReleaseImport"; readonly importId: number; readonly localRefs: number; readonly remoteRefs: number; readonly sentReleaseCount: number }
@@ -1113,10 +1120,21 @@ export class RpcConnection {
     this.transport.send(encodeRpcMessage(input));
   }
 
+  private emitTrace(event: RpcTraceEvent): void {
+    if (this.onTrace === undefined) return;
+    try {
+      this.onTrace(event);
+    } catch {
+    }
+  }
+
   private handleClosed(error?: Error): void {
     if (this.closed) return;
     this.closed = true;
     this.closeError = error ?? new RpcExceptionError("Connection closed.", RpcExceptionType.DISCONNECTED);
+    const openExports = this.exports.size;
+    const openImports = this.imports.size;
+    const openAnswers = this.answers.size;
 
     for (const q of this.questions.values()) {
       q.error = this.closeError;
@@ -1142,14 +1160,6 @@ export class RpcConnection {
       } catch {
       }
     }
-    if (this.onTrace !== undefined) {
-      this.onTrace({
-        kind: "close",
-        openExports: this.exports.size,
-        openImports: this.imports.size,
-        openAnswers: this.answers.size,
-      });
-    }
     this.answers.clear();
 
     for (const exp of this.exports.values()) {
@@ -1162,6 +1172,12 @@ export class RpcConnection {
     this.imports.clear();
     this.vineLinks.clear();
     this.localJoinBuckets.clear();
+    this.emitTrace({
+      kind: "close",
+      openExports,
+      openImports,
+      openAnswers,
+    });
     this.onCloseCallback?.(error);
   }
 
@@ -1271,7 +1287,7 @@ export class RpcConnection {
       }
     }
     if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "serverReleaseExport",
         exportId: id,
         referenceCount: count,
@@ -1301,7 +1317,7 @@ export class RpcConnection {
       const resolved = entry.resolvedTo;
       this.imports.delete(importId);
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "clientReleaseImport",
           importId,
           localRefs: 0,
@@ -1316,7 +1332,7 @@ export class RpcConnection {
         resolved.ref.release();
       }
     } else if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "clientReleaseImport",
         importId,
         localRefs: entry.localRefs,
@@ -1656,7 +1672,7 @@ export class RpcConnection {
     const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
     if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "serverReturn",
         answerId: answer.id,
         exportIds: exportedIdsSnapshot,
@@ -2013,7 +2029,7 @@ export class RpcConnection {
     const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
     if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "serverReturn",
         answerId: answer.id,
         exportIds: exportedIdsSnapshot,
@@ -2060,7 +2076,7 @@ export class RpcConnection {
     const exportedIdsSnapshot = this.onTrace !== undefined ? [...answer.exportedResultIds] : undefined;
     this.drainAnswerQueues(answer);
     if (this.onTrace !== undefined && exportedIdsSnapshot !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "serverReturn",
         answerId: answer.id,
         exportIds: exportedIdsSnapshot,
@@ -2110,7 +2126,7 @@ export class RpcConnection {
     if (!answer.done) {
       answer.abortController.abort();
       if (this.onTrace !== undefined) {
-        this.onTrace({
+        this.emitTrace({
           kind: "serverFinish",
           answerId: answer.id,
           releaseResultCaps: finish.releaseResultCaps,
@@ -2122,7 +2138,7 @@ export class RpcConnection {
     }
     this.finalizeFinishedAnswer(answer);
     if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "serverFinish",
         answerId: answer.id,
         releaseResultCaps: finish.releaseResultCaps,
@@ -2149,7 +2165,7 @@ export class RpcConnection {
     };
     this.pendingEmbargoes.set(embargoId, embargo);
     if (this.onTrace !== undefined) {
-      this.onTrace({ kind: "embargoStart", embargoId });
+      this.emitTrace({ kind: "embargoStart", embargoId });
     }
     this.sendRpcMessage({
       kind: "disembargo",
@@ -2228,7 +2244,7 @@ export class RpcConnection {
     this.pendingEmbargoes.delete(embargoId);
     embargo.lifted = true;
     if (this.onTrace !== undefined) {
-      this.onTrace({ kind: "embargoLift", embargoId });
+      this.emitTrace({ kind: "embargoLift", embargoId });
     }
     const queued = embargo.queued.splice(0, embargo.queued.length);
     for (const item of queued) {
@@ -2864,7 +2880,7 @@ export class RpcConnection {
         },
       });
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "clientFinish", questionId, releaseResultCaps });
+        this.emitTrace({ kind: "clientFinish", questionId, releaseResultCaps });
       }
     };
 
@@ -2874,10 +2890,11 @@ export class RpcConnection {
         if (question.releasedResultCaps) {
           this.questions.delete(questionId);
           if (this.onTrace !== undefined) {
-            this.onTrace({
+            this.emitTrace({
               kind: "clientReceiveReturn",
               questionId,
               importIds: [],
+              impRefs: {},
               canceled: true,
               onlyPromisePipeline: question.onlyPromisePipeline,
             });
@@ -2918,15 +2935,21 @@ export class RpcConnection {
 
         if (this.onTrace !== undefined) {
           const importIds: number[] = [];
+          const impRefs: Record<number, { readonly local: number; readonly remote: number }> = {};
           for (const desc of results.capTable) {
             if (desc.kind === "senderHosted" || desc.kind === "senderPromise") {
               importIds.push(desc.id);
+              const imp = this.imports.get(desc.id);
+              if (imp !== undefined) {
+                impRefs[desc.id] = { local: imp.localRefs, remote: imp.remoteRefs };
+              }
             }
           }
-          this.onTrace({
+          this.emitTrace({
             kind: "clientReceiveReturn",
             questionId,
             importIds,
+            impRefs,
             canceled: false,
             onlyPromisePipeline: question.onlyPromisePipeline,
           });
@@ -3118,7 +3141,7 @@ export class RpcConnection {
         },
       });
       if (this.onTrace !== undefined) {
-        this.onTrace({ kind: "clientFinish", questionId: entry.id, releaseResultCaps: true });
+        this.emitTrace({ kind: "clientFinish", questionId: entry.id, releaseResultCaps: true });
       }
       if (entry.onlyPromisePipeline) {
         this.questions.delete(entry.id);
@@ -3187,7 +3210,7 @@ export class RpcConnection {
       },
     });
     if (this.onTrace !== undefined) {
-      this.onTrace({
+      this.emitTrace({
         kind: "sendCall",
         questionId,
         onlyPromisePipeline,
