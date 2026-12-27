@@ -1319,20 +1319,20 @@ export class RpcConnection {
     const meta = clientRefMetaMap.get(cap);
     if (meta === undefined) return cap;
     if (meta.kind === "local") return meta.cap;
-    if (meta.kind === "import") {
-      const cloned = meta.connection._cloneImportClientRef(meta.importId);
+    if (meta.kind === "import" && meta.connection === this) {
+      const cloned = this._cloneImportClientRef(meta.importId);
       if (cloned !== undefined) {
         answer.retainedResultRefs.push(cloned);
         return cloned;
       }
       return cap;
     }
-    if (meta.kind === "promised") {
+    if (meta.kind === "promised" && meta.connection === this) {
       const resolved = meta.getResolvedRef();
       if (resolved !== undefined && resolved !== null) {
         return this.retainExportedCap(resolved, answer);
       }
-      const cloned = meta.connection._clonePromisedClientRef(meta.questionId, meta.transform);
+      const cloned = this._clonePromisedClientRef(meta.questionId, meta.transform);
       if (cloned !== undefined) {
         answer.retainedResultRefs.push(cloned);
         return cloned;
