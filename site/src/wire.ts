@@ -15,6 +15,9 @@ import { readRpcMessage } from "capnp-typescript/rpc-schema";
 
 const IFACE_GALLERY = 0x90a1b2c3d4e50001n;
 const IFACE_ALBUM = 0x90a1b2c3d4e50002n;
+const IFACE_PHOTO = 0x90a1b2c3d4e50003n;
+
+export type ChainDepth = 2 | 3 | 4;
 
 export interface WireFrameRecord {
   readonly direction: "c->s" | "s->c";
@@ -27,8 +30,10 @@ export interface WireFrameRecord {
 
 export interface PipelineRunResult {
   readonly mode: "sequential" | "pipelined";
+  readonly depth: ChainDepth;
   readonly roundTrips: number;
-  readonly photoText: string;
+  readonly photoText: string | null;
+  readonly errorText: string | null;
   readonly frames: readonly WireFrameRecord[];
   readonly totalUnpackedBytes: number;
   readonly totalPackedBytes: number;
@@ -38,6 +43,14 @@ export interface CorruptFrameOutcome {
   readonly ok: boolean;
   readonly stage: "framing" | "rpc" | "accepted";
   readonly summary: string;
+}
+
+export type WireByteRegion = "segment-table" | "root-pointer" | "rpc-body" | "text-payload" | "packed-tag" | "packed-data";
+
+export interface WireByteAnnotation {
+  readonly index: number;
+  readonly region: WireByteRegion;
+  readonly label: string;
 }
 
 function describeRpcFrame(frame: Uint8Array): string {
@@ -65,20 +78,36 @@ function describeRpcFrame(frame: Uint8Array): string {
 }
 
 function createGalleryBootstrap(): RpcCapability {
-  const albumCap: RpcCapability = {
+  const makePhotoCap = (name: string): RpcCapability => ({
+    call: (ifaceId, methodId) => {
+      if (ifaceId !== IFACE_PHOTO || methodId !== 0) {
+        throw new RpcExceptionError("Unknown photo method.");
+      }
+      return {
+        build: (root) => {
+          const out = initStructAtPtr(root, new ObjectSize(0, 1));
+          out.setText(0, `https://cdn.capnp.dev/${name}?sig=9f2a`);
+        },
+      };
+    },
+  });
+
+  const makeAlbumCap = (albumName: string): RpcCapability => ({
     call: (ifaceId, methodId, params) => {
       if (ifaceId !== IFACE_ALBUM || methodId !== 0) {
         throw new RpcExceptionError("Unknown album method.");
       }
       const name = readRootStruct(params).getText(0);
+      const photoCap = makePhotoCap(`${albumName}/${name}`);
       return {
-        build: (root) => {
-          const out = initStructAtPtr(root, new ObjectSize(0, 1));
-          out.setText(0, `photo:${name}:4096x2160.avif`);
+        build: (root, exportCap) => {
+          const out = initStructAtPtr(root, new ObjectSize(0, 2));
+          writeInterfaceField(out, 0, exportCap(photoCap));
+          out.setText(1, `photo:${name}:4096x2160.avif`);
         },
       };
     },
-  };
+  });
 
   return {
     call: (ifaceId, methodId, params) => {
@@ -89,10 +118,12 @@ function createGalleryBootstrap(): RpcCapability {
       if (albumName === "forbidden") {
         throw new RpcExceptionError("Album access denied.");
       }
+      const albumCap = makeAlbumCap(albumName);
       return {
         build: (root, exportCap) => {
-          const out = initStructAtPtr(root, new ObjectSize(0, 1));
+          const out = initStructAtPtr(root, new ObjectSize(0, 2));
           writeInterfaceField(out, 0, exportCap(albumCap));
+          out.setText(1, `album:${albumName}:42-photos`);
         },
       };
     },
@@ -103,7 +134,6 @@ function createRecordedTransportPair(): {
   readonly client: CapnpConnectionTransport;
   readonly server: CapnpConnectionTransport;
   readonly frames: WireFrameRecord[];
-  readonly getRoundTrips: () => number;
 } {
   let onFrameClient: ((frame: Uint8Array) => void) | undefined;
   let onFrameServer: ((frame: Uint8Array) => void) | undefined;
@@ -161,10 +191,35 @@ function createRecordedTransportPair(): {
     close: closeAll,
   };
 
-  return { client, server, frames, getRoundTrips: () => roundTrips };
+  return { client, server, frames };
 }
 
-export async function runPipelined(): Promise<PipelineRunResult> {
+function summarizeFrames(
+  mode: "sequential" | "pipelined",
+  depth: ChainDepth,
+  frames: readonly WireFrameRecord[],
+  photoText: string | null,
+  errorText: string | null,
+): PipelineRunResult {
+  const activeFrames = frames.filter((f) => !f.kind.startsWith("Finish") && !f.kind.startsWith("Release"));
+  const totalUnpackedBytes = activeFrames.reduce((sum, f) => sum + f.unpackedBytes, 0);
+  const totalPackedBytes = activeFrames.reduce((sum, f) => sum + f.packedBytes, 0);
+  const rtts = new Set(activeFrames.filter((f) => f.direction === "c->s").map((f) => f.roundTrip)).size;
+
+  return {
+    mode,
+    depth,
+    roundTrips: rtts,
+    photoText,
+    errorText,
+    frames: activeFrames,
+    totalUnpackedBytes,
+    totalPackedBytes,
+  };
+}
+
+export async function runPipelined(albumName = "tokyo-2026", depth: ChainDepth = 3): Promise<PipelineRunResult> {
+  const photoName = "sunset.avif";
   const pair = createRecordedTransportPair();
   const server = new RpcConnection(pair.server, { bootstrap: createGalleryBootstrap() });
   const client = new RpcConnection(pair.client);
@@ -173,42 +228,62 @@ export async function runPipelined(): Promise<PipelineRunResult> {
     const gallery = client.bootstrap();
     const albumCall = gallery.call(IFACE_GALLERY, 0, (root) => {
       const s = initStructAtPtr(root, new ObjectSize(0, 1));
-      s.setText(0, "tokyo-2026");
+      s.setText(0, albumName);
     });
-    const album = albumCall.pipeline(0);
-    const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
+    const album = depth >= 3 ? albumCall.pipeline(0) : undefined;
+    const photoCall = album?.call(IFACE_ALBUM, 0, (root) => {
       const s = initStructAtPtr(root, new ObjectSize(0, 1));
-      s.setText(0, "sunset.avif");
+      s.setText(0, photoName);
+    });
+    const photo = depth >= 4 && photoCall !== undefined ? photoCall.pipeline(0) : undefined;
+    const urlCall = photo?.call(IFACE_PHOTO, 0, (root) => {
+      initStructAtPtr(root, new ObjectSize(0, 0));
     });
 
-    const photoRes = await photoCall.promise;
-    const photoText = readRootStruct(photoRes.content).getText(0);
-    const albumRes = await albumCall.promise;
-    photoRes.release();
-    album.release();
-    albumRes.release();
+    let photoText: string | null = null;
+    let errorText: string | null = null;
+
+    if (urlCall !== undefined) {
+      try {
+        const res = await urlCall.promise;
+        photoText = readRootStruct(res.content).getText(0);
+        res.release();
+      } catch (error) {
+        errorText = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    if (photoCall !== undefined) {
+      try {
+        const res = await photoCall.promise;
+        if (depth === 3) photoText = readRootStruct(res.content).getText(1);
+        res.release();
+      } catch (error) {
+        if (errorText === null) errorText = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    try {
+      const res = await albumCall.promise;
+      if (depth === 2) photoText = readRootStruct(res.content).getText(1);
+      res.release();
+    } catch (error) {
+      if (errorText === null) errorText = error instanceof Error ? error.message : String(error);
+    }
+
+    photo?.release();
+    album?.release();
     gallery.release();
 
-    const activeFrames = pair.frames.filter((f) => !f.kind.startsWith("Finish") && !f.kind.startsWith("Release"));
-    const totalUnpackedBytes = activeFrames.reduce((sum, f) => sum + f.unpackedBytes, 0);
-    const totalPackedBytes = activeFrames.reduce((sum, f) => sum + f.packedBytes, 0);
-    const rtts = new Set(activeFrames.filter((f) => f.direction === "c->s").map((f) => f.roundTrip)).size;
-
-    return {
-      mode: "pipelined",
-      roundTrips: rtts,
-      photoText,
-      frames: activeFrames,
-      totalUnpackedBytes,
-      totalPackedBytes,
-    };
+    return summarizeFrames("pipelined", depth, pair.frames, photoText, errorText);
   } finally {
     client.close();
     server.close();
   }
 }
 
-export async function runTrueSequential(): Promise<PipelineRunResult> {
+export async function runTrueSequential(albumName = "tokyo-2026", depth: ChainDepth = 3): Promise<PipelineRunResult> {
+  const photoName = "sunset.avif";
   const pair = createRecordedTransportPair();
   const server = new RpcConnection(pair.server, { bootstrap: createGalleryBootstrap() });
   const client = new RpcConnection(pair.client);
@@ -216,48 +291,155 @@ export async function runTrueSequential(): Promise<PipelineRunResult> {
   try {
     const gallery = client.bootstrap();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    let photoText: string | null = null;
+    let errorText: string | null = null;
+
     const albumCall = gallery.call(IFACE_GALLERY, 0, (root) => {
       const s = initStructAtPtr(root, new ObjectSize(0, 1));
-      s.setText(0, "tokyo-2026");
+      s.setText(0, albumName);
     });
-    const albumRes = await albumCall.promise;
-    const album = albumRes.getCap(0);
-    if (album === null) throw new Error("Missing album capability.");
-    const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
-      const s = initStructAtPtr(root, new ObjectSize(0, 1));
-      s.setText(0, "sunset.avif");
-    });
-    const photoRes = await photoCall.promise;
-    const photoText = readRootStruct(photoRes.content).getText(0);
-    photoRes.release();
-    album.release();
-    albumRes.release();
+
+    try {
+      const albumRes = await albumCall.promise;
+      if (depth === 2) {
+        photoText = readRootStruct(albumRes.content).getText(1);
+      } else {
+        const album = albumRes.getCap(0);
+        if (album === null) throw new Error("Missing album capability.");
+        const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
+          const s = initStructAtPtr(root, new ObjectSize(0, 1));
+          s.setText(0, photoName);
+        });
+        const photoRes = await photoCall.promise;
+        if (depth === 3) {
+          photoText = readRootStruct(photoRes.content).getText(1);
+        } else {
+          const photoCap = photoRes.getCap(0);
+          if (photoCap === null) throw new Error("Missing photo capability.");
+          const urlCall = photoCap.call(IFACE_PHOTO, 0, (root) => {
+            initStructAtPtr(root, new ObjectSize(0, 0));
+          });
+          const urlRes = await urlCall.promise;
+          photoText = readRootStruct(urlRes.content).getText(0);
+          urlRes.release();
+          photoCap.release();
+        }
+        photoRes.release();
+        album.release();
+      }
+      albumRes.release();
+    } catch (error) {
+      errorText = error instanceof Error ? error.message : String(error);
+    }
+
     gallery.release();
 
-    const activeFrames = pair.frames.filter((f) => !f.kind.startsWith("Finish") && !f.kind.startsWith("Release"));
-    const totalUnpackedBytes = activeFrames.reduce((sum, f) => sum + f.unpackedBytes, 0);
-    const totalPackedBytes = activeFrames.reduce((sum, f) => sum + f.packedBytes, 0);
-    const rtts = new Set(activeFrames.filter((f) => f.direction === "c->s").map((f) => f.roundTrip)).size;
-
-    return {
-      mode: "sequential",
-      roundTrips: rtts,
-      photoText,
-      frames: activeFrames,
-      totalUnpackedBytes,
-      totalPackedBytes,
-    };
+    return summarizeFrames("sequential", depth, pair.frames, photoText, errorText);
   } finally {
     client.close();
     server.close();
   }
 }
 
-export async function captureOpenAlbumFrame(): Promise<Uint8Array> {
-  const res = await runPipelined();
+export async function captureOpenAlbumFrame(album = "tokyo-2026"): Promise<Uint8Array> {
+  const res = await runPipelined(album);
   const callFrame = res.frames.find((f) => f.direction === "c->s" && f.kind.startsWith("Call(q=2"));
   if (callFrame === undefined) throw new Error("Failed to capture Call frame.");
   return callFrame.raw;
+}
+
+function findAsciiRange(bytes: Uint8Array, needle: string): readonly [number, number] | undefined {
+  const encoded = new TextEncoder().encode(needle);
+  if (encoded.byteLength === 0 || encoded.byteLength > bytes.byteLength) return undefined;
+  for (let i = 0; i <= bytes.byteLength - encoded.byteLength; i++) {
+    let matched = true;
+    for (let j = 0; j < encoded.byteLength; j++) {
+      if (bytes[i + j] !== encoded[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      const end = i + encoded.byteLength + (bytes[i + encoded.byteLength] === 0 ? 1 : 0);
+      return [i, end];
+    }
+  }
+  return undefined;
+}
+
+export function annotateCapnpFrame(bytes: Uint8Array, packed: boolean, textHint = "tokyo-2026"): readonly WireByteAnnotation[] {
+  if (packed) {
+    const out: WireByteAnnotation[] = [];
+    let i = 0;
+    const push = (region: WireByteRegion, label: string) => {
+      out.push({ index: i, region, label });
+      i += 1;
+    };
+    while (i < bytes.byteLength) {
+      const tag = bytes[i] ?? 0;
+      push(
+        "packed-tag",
+        tag === 0x00 ? "Zero-word run tag" : tag === 0xff ? "Literal-word run tag" : "Packed word bitmask tag",
+      );
+      if (tag === 0x00) {
+        if (i < bytes.byteLength) {
+          push("packed-data", `Zero-word run count (+${bytes[i] ?? 0} words)`);
+        }
+      } else if (tag === 0xff) {
+        for (let k = 0; k < 8 && i < bytes.byteLength; k++) {
+          push("packed-data", "Literal word byte");
+        }
+        if (i < bytes.byteLength) {
+          const runCount = bytes[i] ?? 0;
+          push("packed-tag", `Literal run length (${runCount} words)`);
+          for (let k = 0; k < runCount * 8 && i < bytes.byteLength; k++) {
+            push("packed-data", "Literal run payload");
+          }
+        }
+      } else {
+        let ones = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          if ((tag & (1 << bit)) !== 0) ones += 1;
+        }
+        for (let k = 0; k < ones && i < bytes.byteLength; k++) {
+          push("packed-data", "Non-zero packed payload byte");
+        }
+      }
+    }
+    return out;
+  }
+
+  const textRange = findAsciiRange(bytes, textHint);
+  return Array.from(bytes, (b, index) => {
+    if (index < 8) {
+      return {
+        index,
+        region: "segment-table",
+        label: index < 4 ? "Segment count - 1 (uint32 LE)" : "Segment 0 word count (uint32 LE)",
+      };
+    }
+    if (index < 16) {
+      return {
+        index,
+        region: "root-pointer",
+        label: "Root RPC Message struct pointer",
+      };
+    }
+    if (textRange !== undefined && index >= textRange[0] && index < textRange[1]) {
+      const ch = b === 0 ? "\\0" : String.fromCharCode(b);
+      return {
+        index,
+        region: "text-payload",
+        label: `Inline UTF-8 argument byte ('${ch}')`,
+      };
+    }
+    return {
+      index,
+      region: "rpc-body",
+      label: "RPC Call struct & params words",
+    };
+  });
 }
 
 export function probeCorruptedFrame(bytes: Uint8Array, packed: boolean): CorruptFrameOutcome {
@@ -287,10 +469,10 @@ export function probeCorruptedFrame(bytes: Uint8Array, packed: boolean): Corrupt
       return {
         ok: true,
         stage: "accepted",
-        summary: `Decoded Call(q=${c.questionId}, iface=${iface}, method=${c.methodId}, arg=${JSON.stringify(text)})`,
+        summary: `Call(q=${c.questionId}, iface=${iface}, method=${c.methodId}, arg=${JSON.stringify(text)})`,
       };
     }
-    return { ok: true, stage: "rpc", summary: `Decoded valid RPC message ${body.kind} (dispatched safely)` };
+    return { ok: true, stage: "rpc", summary: `Decoded RPC ${body.kind} message safely` };
   } catch (error) {
     return {
       ok: false,

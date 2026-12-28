@@ -1,55 +1,63 @@
 ---
-title: "capnp-typescript: Cap'n Proto RPC for TypeScript"
-description: "Zero-dependency pure TypeScript Cap'n Proto serialization, schema compiler, and Level 1-4 RPC runtime. Runs in browsers, Workers, Deno, Bun, and Node.js."
+title: "Cap'n Proto for TypeScript"
+description: "Zero-dependency Cap'n Proto serialization, schema compiler, and Level 1–4 RPC in pure TypeScript. Runs in browsers, Workers, Deno, Bun, and Node.js."
 ---
 
 <script setup>
+import { ref, shallowRef } from "vue";
+import Architecture from "../src/components/Architecture.vue";
 import Breaker from "../src/components/Breaker.vue";
+import HeroStack from "../src/components/HeroStack.vue";
 import PipelineDemo from "../src/components/PipelineDemo.vue";
+const album = ref("tokyo-2026");
+const pipeline = shallowRef();
 </script>
 
-<section class="screen">
-
-<h1>Cap'n Proto RPC <span>for TypeScript</span></h1>
-
-<p class="lead">
-  Zero-dependency pure TypeScript Cap'n Proto wire codec, schema compiler, and Level 1–4 RPC runtime. Zero Node built-ins in the core — runs directly in browsers, Cloudflare Workers, Deno, Bun, and Node.js.
-</p>
-
-<div class="cta-row">
-  <code class="cta-install">pnpm add capnp-typescript</code>
-  <a class="cta-docs" href="/docs/">Read the docs →</a>
-</div>
-
-<PipelineDemo />
-
+<section class="hero">
+  <div class="hero-copy">
+    <p class="version"><span>v%CAPNP_TYPESCRIPT_VERSION%</span> capnp-typescript</p>
+    <h1>Cap’n Proto <br>for <em>TypeScript</em></h1>
+    <p class="lead">Zero-dependency serialization, a schema compiler and Level 1–4 RPC in pure TypeScript. Runs in browsers, Workers, Deno, Bun and Node.js.</p>
+    <div class="actions">
+      <a class="primary" href="/docs/">Read the docs <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-6-6 6 6-6 6"/></svg></a>
+      <button type="button" class="install" aria-label="Copy install command"><code>pnpm add capnp-typescript</code><span aria-live="polite"></span></button>
+    </div>
+  </div>
+  <HeroStack :result="pipeline" />
 </section>
 
-<section class="proof">
+<ul class="capabilities" aria-label="Package features">
+  <li>Zero dependencies</li>
+  <li>Pure ESM</li>
+  <li>64-bit words</li>
+  <li>capnpc-ts compiler</li>
+  <li>Level 1–4 RPC</li>
+  <li>C++ interop verified</li>
+</ul>
+
+<PipelineDemo v-model:album="album" v-on:pipeline="pipeline = $event" />
+
+<section class="example">
+<div>
 
 ## Use an answer before it arrives
 
-Both lanes above run the real `capnp-typescript` runtime right in your browser. The sequential lane waits for every round trip. The pipelined lane sends `Bootstrap`, `openAlbum`, and `readPhoto` in a single burst — `album` stands for a capability the server has not returned yet.
+`albumCall.pipeline(0)` addresses the album capability in the first pointer slot of a future answer. Send `readPhoto` now and await the photo directly.
+
+[Explore RPC pipelining →](/docs/rpc/#pipelining-and-cancellation)
+
+</div>
 
 ```ts mark=pipeline
 const gallery = client.bootstrap();
-const albumCall = gallery.call(IFACE_GALLERY, 0, (root) => {
-  const s = initStructAtPtr(root, new ObjectSize(0, 1));
-  s.setText(0, "tokyo-2026");
-});
+const albumCall = gallery.call(IFACE_GALLERY, 0, openAlbum);
 const album = albumCall.pipeline(0);
-const photoCall = album.call(IFACE_ALBUM, 0, (root) => {
-  const s = initStructAtPtr(root, new ObjectSize(0, 1));
-  s.setText(0, "sunset.avif");
-});
-
-const photoRes = await photoCall.promise;
+const photoCall = album.call(IFACE_ALBUM, 0, readPhoto);
+const photo = await photoCall.promise;
 ```
 
-## Break a wire frame
-
-Networks corrupt bytes and untrusted peers send malformed headers or packed bombs. Click any byte of the live `openAlbum` `Call` frame below, toggle packed framing, inject a segment-count bomb, or truncate the tail to see `capnp-typescript` reject bad frames before allocating oversized buffers.
-
-<Breaker />
-
 </section>
+
+<Breaker :album="album" />
+
+<Architecture />
